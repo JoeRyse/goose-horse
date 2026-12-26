@@ -1,16 +1,40 @@
 import base64
 from datetime import datetime
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import google.generativeai as genai
 from json_repair import repair_json
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
+
+from handicapping_engine import (
+    FALLBACK_HANDICAPPER_MODELS,
+    FALLBACK_PARSER_MODELS,
+    analyze_race_pace_map,
+    build_fallback_model_chain,
+    calculate_composite_rating,
+    compute_field_probabilities_and_value,
+    fetch_available_gemini_models,
+    filter_scratched_contenders,
+    format_model_label,
+    generate_multi_race_anchors_v2,
+    generate_value_wagers,
+    load_weights_for_track,
+    normalize_model_name as engine_normalize_model_name,
+    normalize_running_style,
+    parse_scratches_text,
+    pick_default_handicapper_model,
+    pick_default_parser_model,
+    recommended_max_output_tokens,
+    slice_pdf_pages_by_race,
+)
 
 # --- CONFIGURATION ---
 st.set_page_config(page_title="Exacta AI | Finding Value in Every Race", page_icon="🏇", layout="wide")
@@ -43,21 +67,15 @@ for d in [
 DB_PATH = os.path.join(LOGS_DIR, "master_betting_history.db")
 
 
-def normalize_model_name(name):
-  """Maps legacy or shorthand Gemini model strings to active supported API endpoints."""
-  clean = str(name).strip()
-  if clean.startswith("models/"):
-    clean = clean.replace("models/", "")
+def normalize_model_name(name, available_ids=None):
+  """Cleans Gemini model strings without overriding valid models selected from the user's API key."""
+  return engine_normalize_model_name(name, available_ids=available_ids)
 
-  mapping = {
-      "gemini-1.5-pro": "gemini-3.8-flash",
-      "gemini-1.5-flash": "gemini-3.8-flash",
-      "gemini-1.5-flash-latest": "gemini-3.8-flash",
-      "3.8-flash": "gemini-3.8-flash",
-      "4-hydrogen": "gemini-4-hydrogen",
-      "hydrogen": "gemini-4-hydrogen",
-  }
-  return mapping.get(clean, clean)
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_fetch_models(api_key_fingerprint, _api_key):
+  """Cached live lookup of all generateContent models accessible with the user's API key."""
+  return fetch_available_gemini_models(_api_key)
 
 
 
@@ -126,6 +144,24 @@ def init_db():
         PRIMARY KEY (date, track, race_number)
     )
     """)
+
+  # Migrate missing columns for results (prevents crashes after backfill scripts recreate minimal schema)
+  c.execute("PRAGMA table_info(results)")
+  res_cols = set(col[1] for col in c.fetchall())
+  req_res_cols = [
+      ("place_payout", "REAL DEFAULT 0.0"),
+      ("show_payout", "REAL DEFAULT 0.0"),
+      ("p2_place_payout", "REAL DEFAULT 0.0"),
+      ("p2_show_payout", "REAL DEFAULT 0.0"),
+      ("p3_show_payout", "REAL DEFAULT 0.0"),
+      ("exacta_payout", "REAL DEFAULT 0.0"),
+      ("trifecta_payout", "REAL DEFAULT 0.0"),
+      ("superfecta_payout", "REAL DEFAULT 0.0"),
+      ("scratches", "TEXT DEFAULT 'None'"),
+  ]
+  for col_name, col_type in req_res_cols:
+    if col_name not in res_cols:
+      c.execute(f"ALTER TABLE results ADD COLUMN {col_name} {col_type}")
 
   conn.commit()
   conn.close()
@@ -449,115 +485,13 @@ def is_valid_pick(pick):
 
 
 def generate_dynamic_wagers(race, is_sloppy_or_ott=False):
-    """
-    Calculates Tiered Win Bets, Dynamic Exacta Keys, and Selective Danger Overlays 
-    based on final locally adjusted ratings and selections.
-    Widens Solo Lock gap threshold to +7.0 pts on Sloppy/Muddy or Off-The-Turf cards.
-    """
-    contenders = race.get("all_contenders", []) or race.get("selections", [])
-    if not contenders:
-        contenders = race.get("raw_features_dump", {}).get("contenders", [])
-        
-    if not contenders or len(contenders) < 2:
-        return "<b>🎯 WIN:</b> PASS (Insufficient Field Size)"
-    
-    sorted_contenders = sorted(
-        contenders, 
-        key=lambda x: x.get('rating', x.get('features', {}).get('ai_holistic_score', 0)), 
-        reverse=True
-    )
-    
-    top_pick = sorted_contenders[0]
-    runner_2 = sorted_contenders[1]
-    
-    top_score = float(top_pick.get('rating', top_pick.get('features', {}).get('ai_holistic_score', 0)))
-    runner_2_score = float(runner_2.get('rating', runner_2.get('features', {}).get('ai_holistic_score', 0)))
-    gap = top_score - runner_2_score
-    
-    top_num = str(top_pick.get('number', top_pick.get('program_number', '')))
-    top_name = str(top_pick.get('name', top_pick.get('horse_name', '')))
-    
-    r2_num = str(runner_2.get('number', runner_2.get('program_number', '')))
-    r3_num = str(sorted_contenders[2].get('number', sorted_contenders[2].get('program_number', ''))) if len(sorted_contenders) > 2 else ""
-    
-    danger_horse = race.get("danger_horse", {})
-    danger_num = str(danger_horse.get('number', danger_horse.get('program_number', '')))
-    danger_score = float(danger_horse.get('rating', 0)) if danger_horse else 0.0
-    
-    wager_lines = []
-    
-    # Variance Widening Rule: Solo Lock gap threshold widens to +7.0 on Sloppy/Muddy/OTT cards
-    lock_threshold = 7.0 if is_sloppy_or_ott else 5.0
-
-    # 1. Tiered Win Strategy
-    if top_score >= 90.0 and gap >= lock_threshold:
-        wager_lines.append(f"<b>🎯 TIER 1 WIN:</b> $25 Win on <b>#{top_num} {top_name}</b> (Solo Lock - Gap: +{gap:.1f} pts)")
-    elif gap >= 1.0:
-        wager_lines.append(f"<b>🎯 WIN:</b> $10 Win on <b>#{top_num} {top_name}</b>")
-    else:
-        wager_lines.append(f"<b>🎯 WIN:</b> PASS Win Wager (Tight Gap: +{gap:.1f} pts on #{top_num} {top_name})")
-        
-    # 2. Dynamic Exacta Strategy
-    if top_score >= 90.0 and gap >= lock_threshold:
-        target_under = [r2_num]
-        if r3_num and r3_num != r2_num:
-            target_under.append(r3_num)
-        if danger_num and danger_num not in target_under and danger_num != top_num:
-            target_under.append(danger_num)
-            
-        under_str = ", #".join(filter(None, target_under))
-        wager_lines.append(f"<b>🎟️ $3 EXACTA KEY:</b> #{top_num} over (#{under_str}) [$9 total stake]")
-    else:
-        box_targets = [top_num, r2_num]
-        if danger_num and danger_num not in box_targets:
-            box_targets.append(danger_num)
-        elif r3_num and r3_num not in box_targets:
-            box_targets.append(r3_num)
-            
-        box_str = ", #".join(filter(None, box_targets))
-        wager_lines.append(f"<b>🎟️ $2 EXACTA BOX:</b> #{box_str} (Selective Box)")
-
-    # 3. SELECTIVE Danger Overlay
-    if danger_horse and danger_num and danger_num != top_num:
-        danger_gap = top_score - danger_score
-        is_close_threat = danger_gap <= 3.5  
-        is_not_lock = gap < lock_threshold  # Allows side-car bets when top pick isn't a lock
-        
-        if is_not_lock and is_close_threat:
-            danger_name = str(danger_horse.get('name', danger_horse.get('horse_name', '')))
-            wager_lines.append(f"<b>⚠️ DANGER OVERLAY:</b> $5 Win/Place Side-Car on <b>#{danger_num} {danger_name}</b>")
-
-    return "<br>".join(wager_lines)
+  """Delegates to the value-aware wagering engine (fair odds + overlays + false favorites)."""
+  return generate_value_wagers(race, is_sloppy_or_ott=is_sloppy_or_ott)
 
 
 def generate_multi_race_anchors(all_races):
-    """
-    Identifies consecutive Solo Locks (Gap >= +5.0) across the card and builds Pick 3/4 Anchor tickets.
-    """
-    locks = []
-    for race in all_races:
-        contenders = race.get("raw_features_dump", {}).get("contenders", [])
-        if not contenders:
-            contenders = race.get("contenders", [])
-            
-        if len(contenders) >= 2:
-            sorted_c = sorted(contenders, key=lambda x: x.get('features', {}).get('ai_holistic_score', 0), reverse=True)
-            top = sorted_c[0]
-            gap = top.get('features', {}).get('ai_holistic_score', 0) - sorted_c[1].get('features', {}).get('ai_holistic_score', 0)
-            
-            # Requires Rating >= 90 AND Gap >= +5.0
-            if top.get('features', {}).get('ai_holistic_score', 0) >= 90.0 and gap >= 5.0:
-                locks.append((race.get('number', 0), top.get('program_number', ''), top.get('horse_name', '')))
-    
-    multi_tickets = []
-    for i in range(len(locks) - 1):
-        r1_num, r1_num_pgm, r1_horse = locks[i]
-        r2_num, r2_num_pgm, r2_horse = locks[i+1]
-        
-        if r2_num == r1_num + 1:
-            multi_tickets.append(f"<b>🔥 CONSECUTIVE LOCK SEQUENCE (R{r1_num} ➔ R{r2_num}):</b> Single <b>#{r1_num_pgm} {r1_horse}</b> in R{r1_num} & <b>#{r2_num_pgm} {r2_horse}</b> in R{r2_num} on rolling Pick 3/4/DD tickets.")
-
-    return multi_tickets
+  """Identifies consecutive Solo Locks using FINAL locally-adjusted ratings."""
+  return generate_multi_race_anchors_v2(all_races)
 
 
 def load_track_catalog():
@@ -647,23 +581,7 @@ OPTIMIZED_WEIGHTS_PATH = os.path.join(DATA_DIR, "optimized_weights.json")
 
 
 def get_weights_for_track(track_name):
-  default_weights = {
-      "lone_speed_bonus": 4,
-      "trouble_trip_bonus": 4,
-      "sprint_route_bonus": -2,
-  }
-
-  if os.path.exists(OPTIMIZED_WEIGHTS_PATH):
-    try:
-      with open(OPTIMIZED_WEIGHTS_PATH, "r", encoding="utf-8") as f:
-        all_weights = json.load(f)
-        for stored_track, data in all_weights.items():
-          if stored_track.lower() == track_name.lower():
-            return data.get("weights", default_weights)
-    except:
-      pass
-
-  return default_weights
+  return load_weights_for_track(track_name, OPTIMIZED_WEIGHTS_PATH)
 
 
 def update_homepage():
@@ -726,8 +644,40 @@ def update_homepage():
       html += f'<a href="meetings/{f}" class="card"><div class="card-body"><span class="track-name">{display_name}</span><span class="status">● View Form</span></div></a>'
     html += "</div>"
   html += "</div></body></html>"
-  with open(os.path.join(DOCS_DIR, "index.html"), "w", encoding="utf-8") as f:
-    f.write(html)
+  index_path = os.path.join(DOCS_DIR, "index.html")
+  # Avoid fighting OneDrive sync when index.html is already up to date
+  try:
+    if os.path.exists(index_path):
+      with open(index_path, "r", encoding="utf-8") as existing_f:
+        if existing_f.read() == html:
+          return
+  except OSError:
+    pass
+
+  # Write safely with retries (handles transient Windows OneDrive sync locks / Errno 22)
+  tmp_path = os.path.join(DOCS_DIR, ".index.html.tmp")
+  last_err = None
+  for attempt in range(3):
+    try:
+      with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(html)
+      os.replace(tmp_path, index_path)
+      return
+    except OSError as exc:
+      last_err = exc
+      try:
+        with open(index_path, "w", encoding="utf-8") as f:
+          f.write(html)
+        return
+      except OSError as exc2:
+        last_err = exc2
+        time.sleep(0.35 * (attempt + 1))
+  # Non-fatal fallback: never crash the Streamlit app because of a OneDrive sync lock
+  if last_err:
+    try:
+      st.sidebar.warning(f"OneDrive temporarily locked docs/index.html ({last_err}). Will retry on Save & Publish.")
+    except Exception:
+      pass
 
 
 CLEAN_CSS = """
@@ -891,15 +841,23 @@ def generate_meeting_html(data, region_override, is_preview_mode=False):
         "exacta-gold" if is_best_bet and len(exacta_strat) > 3 else "exacta-box"
     )
 
+    pace_summary = (r.get("pace_map") or {}).get("summary", "")
+    risk_note = str(r.get("why_top_pick_could_lose", "") or "").strip()
+
     html += f"""<div id="race-{r_num}" class="race-section">
-        <div class="race-header"><div>RACE {r_num} - {r.get('distance','')}{surface}</div><div style="font-size:0.9em; opacity:0.8">{confidence}</div></div>
+        <div class="race-header"><div>RACE {r_num} - {r.get('distance','')}{surface}</div><div style="font-size:0.9em; opacity:0.8">{confidence}</div></div>"""
+
+    if pace_summary:
+      html += f"""<div style="padding:8px 20px; background:#eff6ff; border-bottom:1px solid #bfdbfe; font-size:0.88rem; color:#1e3a8a; font-weight:700;">⏱️ PACE MAP: {pace_summary}</div>"""
+
+    html += f"""
         <div class="picks-grid">
         <div class="pick-box {top_class}"><b>{top_label}: #{top.get('number','')} {top_name}</b><br><small>{top.get('reason','')}</small></div>"""
 
     if show_danger:
       html += f"""<div class="pick-box panel-danger"><b>⚠️ DANGER: #{dang.get('number','')} {dang.get('name','')}</b><br><small>{dang.get('reason','')}</small></div>"""
 
-    html += f"""</div><div class="table-container"><table><thead><tr><th>#</th><th>Horse</th><th>Reasoning / Notes</th></tr></thead><tbody>"""
+    html += f"""</div><div class="table-container"><table><thead><tr><th>#</th><th>Horse</th><th>Rating / Fair Odds</th><th>Reasoning / Notes</th></tr></thead><tbody>"""
 
     for s in selections[:4]:
       style = (
@@ -907,9 +865,25 @@ def generate_meeting_html(data, region_override, is_preview_mode=False):
           if str(s.get("number")) == str(top.get("number"))
           else ""
       )
-      html += f"<tr{style}><td>{s.get('number')}</td><td>{s.get('name')}</td><td>{s.get('reason')}</td></tr>"
+      rat_val = s.get("rating", "")
+      win_p = s.get("win_prob")
+      fair_o = s.get("fair_odds", "")
+      ml_o = s.get("ml_odds", "")
+      val_tag = s.get("value_tag", "")
+      rating_cell = f"<b>{rat_val}</b>"
+      if win_p:
+        rating_cell += f"<br><small>{win_p:.0f}% | Fair {fair_o}</small>"
+      if ml_o:
+        rating_cell += f"<br><small>ML: {ml_o}" + (f" ({val_tag})" if val_tag and val_tag != "Fair Price" else "") + "</small>"
+      html += f"<tr{style}><td>{s.get('number')}</td><td>{s.get('name')}</td><td>{rating_cell}</td><td>{s.get('reason')}</td></tr>"
 
-    if len(exacta_strat) > 3:
+    if risk_note:
+      html += f"""</tbody></table></div><div style="margin:10px 16px 0 16px; padding:8px 14px; background:#fefce8; border-left:4px solid #eab308; border-radius:6px; font-size:0.88rem; color:#713f12;"><b>🔍 DEVIL'S ADVOCATE RISK CHECK:</b> {risk_note}</div>"""
+      if len(exacta_strat) > 3:
+        html += f"""<div class="{exacta_class}"><b>BETTING STRATEGY:</b> {exacta_strat}</div></div>"""
+      else:
+        html += "</div>"
+    elif len(exacta_strat) > 3:
       html += f"""</tbody></table></div><div class="{exacta_class}"><b>BETTING STRATEGY:</b> {exacta_strat}</div></div>"""
     else:
       html += "</tbody></table></div></div>"
@@ -924,7 +898,9 @@ def generate_meeting_html(data, region_override, is_preview_mode=False):
   return html
 
 
-update_homepage()
+# Only generate docs/index.html on startup if missing; otherwise refreshed on Save & Publish
+if not os.path.exists(os.path.join(DOCS_DIR, "index.html")):
+  update_homepage()
 
 # --- SIDEBAR UI ---
 st.sidebar.header("⚙️ Settings")
@@ -945,6 +921,7 @@ api_key = st.sidebar.text_input(
 if api_key:
   os.environ["GOOGLE_API_KEY"] = api_key
   os.environ["GEMINI_API_KEY"] = api_key
+  genai.configure(api_key=api_key)
 
 st.sidebar.markdown("---")
 st.sidebar.header("🚀 GitHub & Vercel Deploy")
@@ -962,29 +939,107 @@ if st.sidebar.button("🚀 PUSH NEW CARDS TO VERCEL"):
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("🤖 Dual-Engine AI Pipeline")
-parser_model_options = [
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.5-flash-lite",
-]
+
+available_models_meta = []
+models_fetch_error = None
+if api_key:
+  key_fp = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+  col_m1, col_m2 = st.sidebar.columns([2, 1])
+  with col_m2:
+    if st.button("🔄 Refresh", key="refresh_models_btn", help="Re-query Google API for all available models on your key"):
+      cached_fetch_models.clear()
+      st.rerun()
+  available_models_meta, models_fetch_error = cached_fetch_models(key_fp, api_key)
+  with col_m1:
+    if available_models_meta:
+      st.caption(f"✅ **{len(available_models_meta)} models** available on your API key")
+    elif models_fetch_error:
+      st.caption("⚠️ Could not list models (using defaults)")
+else:
+  st.sidebar.caption("🔑 Enter your API key above to load all available models.")
+
+show_all_endpoints = st.sidebar.checkbox(
+    "Include specialized/TTS/image endpoints",
+    value=False,
+    help="Unchecked hides audio/TTS/image-only endpoints; check to show literally every generateContent model on your API key.",
+)
+
+if available_models_meta:
+  if show_all_endpoints:
+    filtered_meta = available_models_meta
+  else:
+    filtered_meta = [
+        m for m in available_models_meta
+        if not any(tag in m["id"].lower() for tag in ["tts", "image-generation", "-image", "audio", "robotics", "computer-use"])
+    ] or available_models_meta
+  models_by_id = {m["id"]: m for m in filtered_meta}
+  all_model_ids = [m["id"] for m in filtered_meta]
+  default_parser = pick_default_parser_model(all_model_ids)
+  default_handicapper = pick_default_handicapper_model(all_model_ids)
+  parser_model_options = all_model_ids
+  model_options = all_model_ids
+else:
+  models_by_id = {}
+  all_model_ids = []
+  parser_model_options = list(FALLBACK_PARSER_MODELS)
+  model_options = list(FALLBACK_HANDICAPPER_MODELS)
+  default_parser = parser_model_options[0]
+  default_handicapper = model_options[0]
+
+# Auto-apply ideal defaults whenever the API key or available model list changes
+active_catalog_sig = f"{hashlib.sha256((api_key or '').encode('utf-8')).hexdigest()[:10]}:{default_parser}:{default_handicapper}"
+if st.session_state.get("_ideal_model_sig") != active_catalog_sig:
+  st.session_state["sidebar_parser_model"] = default_parser
+  st.session_state["sidebar_target_model"] = default_handicapper
+  st.session_state["_ideal_model_sig"] = active_catalog_sig
+
+# Ensure stored selections remain valid if the toggle changes
+if st.session_state.get("sidebar_parser_model") not in parser_model_options:
+  st.session_state["sidebar_parser_model"] = default_parser
+if st.session_state.get("sidebar_target_model") not in model_options:
+  st.session_state["sidebar_target_model"] = default_handicapper
+
+st.sidebar.caption(f"✨ **Ideal Setup:** `{default_parser}` (Parse) ➔ `{default_handicapper}` (Handicap)")
+
 parser_model = st.sidebar.selectbox(
-    "📄 PDF Parser Model (Fast Extraction)", parser_model_options, index=0
+    "📄 PDF Parser Model (Fast Extraction)",
+    parser_model_options,
+    format_func=lambda mid: format_model_label(mid, models_by_id),
+    key="sidebar_parser_model",
 )
-model_options = [
-    "gemini-4-hydrogen",
-    "gemini-4-argon",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.1-pro-preview",
-]
 target_model = st.sidebar.selectbox(
-    "🧠 Handicapping Model (Deep Analysis)", model_options, index=0
+    "🧠 Handicapping Model (Deep Analysis)",
+    model_options,
+    format_func=lambda mid: format_model_label(mid, models_by_id),
+    key="sidebar_target_model",
 )
+if parser_model != default_parser or target_model != default_handicapper:
+  if st.sidebar.button("✨ Reset to Ideal Setup", key="reset_ideal_models_btn"):
+    st.session_state["sidebar_parser_model"] = default_parser
+    st.session_state["sidebar_target_model"] = default_handicapper
+    st.rerun()
 if st.sidebar.checkbox("Type a Custom Model Name?"):
   target_model = st.sidebar.text_input(
-      "Handicapping Model Name", value="gemini-4-hydrogen"
-  )
-creativity_temp = st.sidebar.slider("Creativity (Temperature)", 0.0, 1.0, 0.4, 0.1)
+      "Handicapping Model Name", value=target_model
+  ).strip()
+
+if models_fetch_error and api_key:
+  with st.sidebar.expander("⚠️ Model list warning"):
+    st.caption(models_fetch_error)
+
+creativity_temp = st.sidebar.slider(
+    "Creativity (Temperature)",
+    0.0,
+    1.0,
+    0.15,
+    0.05,
+    help="Lower temperature (0.0 - 0.2) produces more disciplined, repeatable quantitative ratings.",
+)
+enable_devils_advocate = st.sidebar.checkbox(
+    "🔍 2nd-Pass Devil's Advocate Audit",
+    value=False,
+    help="Runs a fast adversarial critique pass on every race to catch bounce risks, pace traps, false favorites, and inflated Solo Locks.",
+)
 manual_races_input = st.sidebar.number_input(
     "Total Races (0 = Auto-detect)",
     min_value=0,
@@ -992,9 +1047,6 @@ manual_races_input = st.sidebar.number_input(
     value=0,
     help="Set to 13, 14, etc. to manually override race count.",
 )
-
-if api_key:
-  genai.configure(api_key=api_key)
 
 # --- TRACK DB LOADER ---
 track_catalog = load_track_catalog()
@@ -1045,7 +1097,48 @@ tab_handicap, tab_analytics, tab_results = st.tabs([
 with tab_handicap:
   st.title(f"🏆 Exacta AI: {selected_track}")
   uploaded_file = st.file_uploader(f"Upload {selected_region} PDF", type="pdf")
-  scratches = st.text_area("📋 Scratchings / Updates", height=70)
+
+  col_cond1, col_cond2, col_cond3 = st.columns([2, 2, 1])
+  with col_cond1:
+    selected_going = st.selectbox(
+        "🌧️ Track Condition / Going",
+        [
+            "Auto-Detect from PDF",
+            "Fast / Firm / Good 3-4",
+            "Good / Good to Soft / Soft 5-6",
+            "Sloppy / Muddy / Sealed",
+            "Soft 7 / Heavy 8-10",
+            "Synthetic / All-Weather",
+        ],
+        index=0,
+        key="tab1_going_select",
+    )
+  with col_cond2:
+    live_card_bias = st.selectbox(
+        "🧭 Live Observed Card Bias",
+        [
+            "None / Neutral",
+            "Speed / Inside Rail Dominating",
+            "Outside / Closers Dominating",
+            "Portable Rail Out 6m+",
+        ],
+        index=0,
+        key="tab1_live_bias_select",
+        help="Update mid-card if early races reveal a strong rail, speed, or closer bias.",
+    )
+  with col_cond3:
+    st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+    off_turf_toggle = st.checkbox(
+        "🚫 Off Turf",
+        value=False,
+        key="tab1_ott_toggle",
+        help="Check when turf races are moved to the main dirt track.",
+    )
+
+  scratches = st.text_area(
+      "📋 Scratchings / Updates (e.g., R1: 2, 5 | R3: #4 Horse Name)",
+      height=75,
+  )
 
   if "html_content" not in st.session_state:
     st.session_state.html_content = None
@@ -1073,18 +1166,22 @@ with tab_handicap:
           with open(temp_pdf_path, "wb") as f:
             f.write(uploaded_file.getbuffer())
 
-          remote_file = genai.upload_file(
-              temp_pdf_path, mime_type="application/pdf"
-          )
-          upload_wait = 0
-          while remote_file.state.name == "PROCESSING" and upload_wait < 30:
-            time.sleep(1)
-            upload_wait += 1
-            remote_file = genai.get_file(remote_file.name)
+          import threading
+          _remote_file_state = {"file": None, "lock": threading.Lock()}
 
-          if remote_file.state.name == "FAILED":
-            st.error("❌ Google AI File API failed to process the PDF program. Please try re-uploading the file.")
-            st.stop()
+          def get_remote_file():
+            with _remote_file_state["lock"]:
+              if _remote_file_state["file"] is None:
+                rf = genai.upload_file(temp_pdf_path, mime_type="application/pdf")
+                upload_wait = 0
+                while rf.state.name == "PROCESSING" and upload_wait < 30:
+                  time.sleep(1)
+                  upload_wait += 1
+                  rf = genai.get_file(rf.name)
+                if rf.state.name == "FAILED":
+                  raise RuntimeError("Google AI File API failed to process the PDF program.")
+                _remote_file_state["file"] = rf
+              return _remote_file_state["file"]
 
           # --- DYNAMIC REGIONAL SYSTEM PROMPT RESOLVER ---
           region_str = str(selected_region).upper()
@@ -1137,10 +1234,21 @@ with tab_handicap:
               else "No historical bias data."
           )
 
-          # --- 1. SYSTEM INSTRUCTION (Strict Persona & Master Schema) ---
+          effective_going_note = (
+              selected_going
+              if selected_going != "Auto-Detect from PDF"
+              else "Detect from PDF / race conditions"
+          )
+          ott_note = (
+              "YES — ALL TURF RACES MOVED TO DIRT (Re-evaluate using dirt speed figures, dirt PPs, dirt-sire pedigree, and prioritize MTO entrants!)"
+              if off_turf_toggle or any(k in scratches.lower() for k in ["off the turf", "off turf", "off-turf", "moved to dirt"])
+              else "No (unless noted in scratches)"
+          )
+
+          # --- 1. SYSTEM INSTRUCTION (Strict Persona, Anti-Double-Count & v8 6-Pillar Schema) ---
           system_instruction = f"""
-                    You are an Elite Horse Racing AI Handicapper & Feature Extraction Engine for ({selected_region}).
-                    Your primary directive is to strictly evaluate past form, class shifts, pace scenarios, and track biases using the master rules below.
+                    You are an Elite Quantitative Horse Racing AI Handicapper & Feature Extraction Engine for ({selected_region}).
+                    Your primary directive is to strictly evaluate speed figures, class par, post-scratch pace geometry, form cycles (including bounce risk), surface/distance proof, connections intent, and track biases using the master rules below.
 
                     [MASTER HANDICAPPING RULES - {system_file}]
                     {logic_content}
@@ -1148,31 +1256,59 @@ with tab_handicap:
                     [TODAY'S TRACK BIAS & FACTS]
                     {track_facts}
 
-                    [TODAY'S SCRATCHES & TRACK CHANGES]
-                    {scratches if scratches.strip() else "No scratches provided."}
+                    [TODAY'S CONDITIONS, LIVE BIAS & SCRATCHES]
+                    - Going / Track Condition: {effective_going_note}
+                    - Off-The-Turf: {ott_note}
+                    - Live Observed Card Bias: {live_card_bias}
+                    - Official Scratches / Updates: {scratches if scratches.strip() else "No scratches provided."}
+
+                    [CRITICAL ANTI-DOUBLE-COUNTING & CALIBRATION DIRECTIVE]
+                    1. Score EVERY active runner across ALL 6 quantitative pillars on an honest 55-99 scale (65=weak, 75=average, 85=strong contender, 92+=rare standout):
+                       - speed_score: Recent & comparable speed figures / Beyers / Timeform / sectionals normalized for track tier par.
+                       - class_score: Class level, purse/grade par, and VALIDATED class drops (NEVER reward vulnerable MSW-to-MCL drops!).
+                       - pace_fit_score: How well this horse's running style fits today's projected post-scratch pace & straight/rail geometry.
+                       - form_cycle_score: Recency, layoff/1st-up/2nd-up pattern, progression vs peak-effort bounce risk, workouts, and gear changes.
+                       - surface_distance_score: Proven form/pedigree at today's distance, surface, going/moisture, direction, and carried weight.
+                       - connections_score: Contextual jockey/trainer/driver specialty fit & rider choice intent.
+                    2. Our downstream Python engine computes deterministic post-scratch pace bonuses, trouble-trip upgrades, bounce penalties, track geometry, and value overlays. Do NOT artificially inflate ai_holistic_score by +10/+6 to manufacture fake Solo Locks — let genuine multi-pillar superiority create the gap!
+                    3. ALWAYS extract each runner's morning_line_odds verbatim from the program (e.g. '5-2', '9/2', '$4.50') so Python can compute Fair Odds and Value Overlays.
+                    4. Before finalizing scores, run an internal Devil's Advocate check and fill 'why_top_pick_could_lose' honestly (pace duel, bounce risk, distance limit, wide trip, class rise).
 
                     [STRICT OUTPUT SCHEMA]
-                    Return ONLY a valid JSON array conforming strictly to this format. No Markdown, no prose text outside JSON.
+                    Return ONLY a valid JSON array conforming strictly to this format. No Markdown, no prose text outside JSON. NEVER use double quotes inside string values (use single quotes).
                     [
                       {{
                         "race_number": 1,
                         "distance_surface": "7 Furlongs Dirt",
+                        "track_condition": "Fast",
                         "confidence_level": "High",
-                        "suggested_wager": "Exacta Box 1, 2, 5",
+                        "why_top_pick_could_lose": "Concise 1-sentence Devil's Advocate risk check on the #1 ranked horse.",
+                        "suggested_wager": "Exacta Key 5 over 1, 2",
                         "contenders": [
                           {{
                             "program_number": "5",
                             "barrier": "5",
                             "horse_name": "Credit Risk",
-                            "handicapper_notes": "Explicitly state if score was boosted due to Class Drop Elevator, Pace Meltdown, or Lone Speed.",
+                            "morning_line_odds": "5-2",
+                            "handicapper_notes": "Concise evidence-backed notes citing speed figures, class move, pace map fit, and trip/bias angle.",
                             "features": {{
-                              "class_drop_bonus_applied": true,
-                              "pace_scenario_eval": "Standard",
+                              "speed_score": 89,
+                              "class_score": 90,
+                              "pace_fit_score": 88,
+                              "form_cycle_score": 85,
+                              "surface_distance_score": 87,
+                              "connections_score": 84,
                               "ai_holistic_score": 88,
                               "running_style": "P",
+                              "early_speed_pts": 5,
+                              "class_drop_bonus_applied": true,
+                              "pace_scenario_eval": "Standard",
                               "is_lone_speed": false,
-                              "distance_transition": "Route to Sprint",
+                              "distance_transition": "Cutback",
+                              "trouble_trip_grade": "None",
                               "trouble_trip": "None",
+                              "bounce_risk": false,
+                              "key_risk_flag": "None",
                               "is_danger_horse": false
                             }}
                           }}
@@ -1181,7 +1317,7 @@ with tab_handicap:
                     ]
                     """
 
-          # --- 2. FAST LOCAL PDF RACE SCANNER & FALLBACK ---
+          # --- 2. FAST LOCAL PDF RACE SCANNER & SMART PAGE SLICER ---
           st.info("🔍 Scanning PDF program to detect total races...")
 
           # Check Manual UI Override
@@ -1199,6 +1335,7 @@ with tab_handicap:
               pdf_text = ""
               for page in doc:
                 pdf_text += page.get_text() + "\n"
+              doc.close()
 
               # Search for explicit race headers (Race 1, RACE 2, Race #3, R4)
               matches = re.findall(
@@ -1213,7 +1350,6 @@ with tab_handicap:
 
               if matches:
                 found_set = set(int(m) for m in matches if 1 <= int(m) <= 20)
-                # Find longest continuous sequence starting at Race 1
                 seq_max = 0
                 for expected in range(1, 21):
                   if expected in found_set:
@@ -1231,12 +1367,13 @@ with tab_handicap:
                   'Examine every page of the attached PDF program. List every race number present on the card starting from Race 1 (e.g. Race 1 through Race 8, Race 10, Race 13). What is the total count of sequential races? Respond ONLY with valid JSON: {"total_races": <integer>}'
               )
               try:
+                rf_detect = get_remote_file()
                 pre_model = genai.GenerativeModel(
-                    normalize_model_name(parser_model),
+                    normalize_model_name(parser_model, all_model_ids),
                     generation_config={"response_mime_type": "application/json"},
                 )
                 count_response = pre_model.generate_content(
-                    [detector_prompt, remote_file]
+                    [detector_prompt, rf_detect]
                 )
                 count_json = json.loads(clean_json_string(count_response.text))
                 total_races = int(count_json.get("total_races", 8))
@@ -1249,36 +1386,25 @@ with tab_handicap:
 
             st.success(f"📋 Detected **{total_races} Races** on today's card.")
 
-          # --- 3. DUAL-ENGINE PIPELINE: 3.8-FLASH PDF PARSER -> 4-HYDROGEN HANDICAPPER ---
+          # Smart per-race PDF page slicer (eliminates cross-race hallucination & slashes token usage)
+          race_page_slices = slice_pdf_pages_by_race(temp_pdf_path, total_races)
+          if race_page_slices:
+            st.caption(f"✂️ Smart PDF Slicer isolated **{len(race_page_slices)}/{total_races}** races cleanly (zero cross-race bleed).")
+          else:
+            # Scanned / non-sliceable PDF: pre-upload once before launching workers
+            get_remote_file()
+
+          # --- 3. DUAL-ENGINE PIPELINE (USER-SELECTED PARSER -> USER-SELECTED HANDICAPPER) ---
           import concurrent.futures
 
-          active_parser_name = normalize_model_name(parser_model)
-          active_model_name = normalize_model_name(target_model)
-
-          try:
-            model = genai.GenerativeModel(
-                active_model_name,
-                system_instruction=system_instruction,
-                generation_config={
-                    "response_mime_type": "application/json",
-                    "temperature": creativity_temp,
-                    "max_output_tokens": 8192,
-                },
-            )
-          except Exception:
-            active_model_name = "gemini-3.8-flash"
-            model = genai.GenerativeModel(
-                active_model_name,
-                system_instruction=system_instruction,
-                generation_config={
-                    "response_mime_type": "application/json",
-                    "temperature": creativity_temp,
-                    "max_output_tokens": 8192,
-                },
-            )
+          active_parser_name = normalize_model_name(parser_model, all_model_ids)
+          active_model_name = normalize_model_name(target_model, all_model_ids)
+          parser_fallback_chain = build_fallback_model_chain(active_parser_name, active_parser_name, all_model_ids)
+          handicap_fallback_chain = build_fallback_model_chain(active_model_name, active_parser_name, all_model_ids)
+          parser_max_tokens = min(8192, recommended_max_output_tokens(active_parser_name, models_by_id))
 
           def unwrap_and_normalize_race(raw_obj, expected_r_num):
-            """Unwraps nested JSON structures from Gemini 4 and normalizes contender keys."""
+            """Unwraps nested JSON structures and normalizes v8 6-pillar & legacy contender keys."""
             target = None
             if isinstance(raw_obj, list):
               for item in raw_obj:
@@ -1289,7 +1415,6 @@ with tab_handicap:
               if not target and len(raw_obj) > 0 and isinstance(raw_obj[0], dict):
                 target = raw_obj[0]
             elif isinstance(raw_obj, dict):
-              # Check if wrapped inside {"races": [...]}, {"race": {...}}, {"data": [...]}
               for wrap_key in ["races", "data", "results", "card"]:
                 if isinstance(raw_obj.get(wrap_key), list) and len(raw_obj[wrap_key]) > 0:
                   return unwrap_and_normalize_race(raw_obj[wrap_key], expected_r_num)
@@ -1312,7 +1437,6 @@ with tab_handicap:
               surf_part = str(target.get("surface", ""))
               target["distance_surface"] = f"{dist_part} {surf_part}".strip() or "Standard"
 
-            # Normalize contenders array key
             contenders_list = target.get("contenders")
             if not isinstance(contenders_list, list) or len(contenders_list) == 0:
               for alt_k in ["selections", "runners", "horses", "entries", "field", "top_contenders"]:
@@ -1327,35 +1451,50 @@ with tab_handicap:
               if not isinstance(h, dict):
                 continue
               feats = h.get("features") if isinstance(h.get("features"), dict) else {}
-              # Pull top-level feature keys if model flattened them
               for fk in [
+                  "speed_score",
+                  "class_score",
+                  "pace_fit_score",
+                  "form_cycle_score",
+                  "surface_distance_score",
+                  "connections_score",
                   "ai_holistic_score",
                   "running_style",
+                  "early_speed_pts",
                   "is_lone_speed",
                   "class_drop_bonus_applied",
                   "pace_scenario_eval",
                   "distance_transition",
+                  "trouble_trip_grade",
                   "trouble_trip",
+                  "bounce_risk",
+                  "key_risk_flag",
                   "is_danger_horse",
               ]:
                 if fk not in feats and fk in h:
                   feats[fk] = h[fk]
               if "ai_holistic_score" not in feats:
-                feats["ai_holistic_score"] = h.get("rating", h.get("score", 82))
+                feats["ai_holistic_score"] = h.get("rating", h.get("score", 80))
+
+              ml_odds = str(
+                  h.get("morning_line_odds", h.get("ml_odds", h.get("odds", feats.get("morning_line_odds", ""))))
+                  or ""
+              ).strip()
 
               normalized_contenders.append({
                   "program_number": str(
                       h.get("program_number", h.get("number", h.get("saddle_cloth", h.get("tab_no", h.get("post", "")))))
-                  ),
+                  ).strip(),
                   "barrier": str(
                       h.get("barrier", h.get("post", h.get("draw", h.get("gate", h.get("program_number", "")))))
-                  ),
+                  ).strip(),
                   "horse_name": str(
                       h.get("horse_name", h.get("name", h.get("horse", "Unknown")))
-                  ),
+                  ).strip(),
+                  "morning_line_odds": ml_odds,
                   "handicapper_notes": str(
                       h.get("handicapper_notes", h.get("notes", h.get("reason", h.get("analysis", "Contender."))))
-                  ),
+                  ).strip(),
                   "features": feats,
               })
 
@@ -1363,34 +1502,84 @@ with tab_handicap:
             return target
 
           def parse_race_from_pdf(r_num):
-            """Stage 1: Fast PDF extraction for a single race using gemini-3.8-flash."""
+            """Stage 1: Fast PDF extraction using sliced race text first, falling back to full PDF if scanned."""
+            race_slice = race_page_slices.get(r_num)
             extract_prompt = f"""
-            Extract ALL past performance and race card data for RACE {r_num} ONLY from the attached PDF program for {selected_track}.
+            Extract ALL past performance and race card data for RACE {r_num} ONLY for {selected_track}.
             OFFICIAL SCRATCHES TO EXCLUDE: {scratches if scratches.strip() else "None"}
             Include:
-            1. Race {r_num} exact distance, surface, class/grade, purse, and conditions.
-            2. Every active (non-scratched) runner in the field: Program #, Post/Barrier, Horse Name, Jockey/Driver, Trainer, Weight/Claim/Medications, Morning Line/Odds.
-            3. Running Style (E, E/P, P, S, C), early pace call positions, fractional/sectional splits, last 3-5 Speed Figures & Class Ratings, class transitions, recent finishes, track/distance/wet record, workouts, and trip/comment notes.
-            List EVERY runner in Race {r_num} so no horse is omitted.
+            1. Race {r_num} exact distance, surface, going/track condition, class/grade, purse, and race conditions.
+            2. Every active (non-scratched) runner in the field: Program #, Post/Barrier, Horse Name, Morning Line Odds (verbatim), Jockey/Driver, Trainer, Weight/Claim/Medications/Gear changes.
+            3. Running Style (E, P, S, C), early pace call positions, fractional/sectional splits, last 3-5 Speed Figures & Class Ratings (note any huge career-top spike for bounce risk!), class transitions, recent finishes, track/distance/wet/direction record, workouts/trials, and trouble-trip comment lines.
+            List EVERY active runner in Race {r_num} so no horse is omitted.
             """
-            for p_name in [active_parser_name, "gemini-3.8-flash", "gemini-3.7-flash"]:
-              try:
-                p_model = genai.GenerativeModel(
-                    p_name,
-                    generation_config={
-                        "temperature": 0.1,
-                        "max_output_tokens": 6144,
-                    },
-                )
-                p_resp = p_model.generate_content([extract_prompt, remote_file])
-                if p_resp and p_resp.text and len(p_resp.text.strip()) > 120:
-                  return p_resp.text.strip()
-              except Exception:
-                time.sleep(1.0)
-                continue
-            return ""
+            # Try sliced text first (zero cross-race bleed, 5-10x faster); fallback to full remote_file if empty/scanned
+            payloads = []
+            if race_slice and len(race_slice.get("text", "")) >= 400:
+              payloads.append([f"{extract_prompt}\n\n[RAW PROGRAM TEXT FOR RACE {r_num}]\n{race_slice['text']}"])
+            payloads.append("REMOTE_PDF")
 
-          # Stage 1: Launch controlled 2-worker PDF parsing with gemini-3.8-flash (avoids 429 burst throttling)
+            for payload_item in payloads:
+              req_payload = [extract_prompt, get_remote_file()] if payload_item == "REMOTE_PDF" else payload_item
+              for p_name in parser_fallback_chain[:2]:
+                try:
+                  p_model = genai.GenerativeModel(
+                      p_name,
+                      generation_config={
+                          "temperature": 0.05,
+                          "max_output_tokens": parser_max_tokens,
+                      },
+                  )
+                  p_resp = p_model.generate_content(req_payload)
+                  if p_resp and p_resp.text and len(p_resp.text.strip()) > 160:
+                    return p_resp.text.strip(), (payload_item != "REMOTE_PDF")
+                except Exception:
+                  time.sleep(1.0)
+                  continue
+            return "", False
+
+          def run_devils_advocate_pass(race_num, candidate_race, parsed_sheet, model_name):
+            """Optional 2nd-Pass Red-Team Audit: challenges the top pick for bounce risk, pace traps, and false favorites."""
+            audit_prompt = f"""
+            You are a ruthless Devil's Advocate Syndicate Handicapper auditing Race {race_num} at {selected_track}.
+            Review the initial JSON handicapping output and the race sheet below.
+            Check strictly for:
+            1. Overconfident ratings / fake Solo Locks (top pick facing a speed duel, bounce after a huge career top, wide post trap, or unproven distance/surface).
+            2. Hidden value threats or Grade A trouble-trip horses ranked too low.
+            3. Any scratched runner accidentally included ({scratches if scratches.strip() else "None"}).
+            4. Missing or wrong Morning Line odds.
+
+            Adjust pillar scores (speed_score, class_score, pace_fit_score, form_cycle_score, surface_distance_score, connections_score, ai_holistic_score), bounce_risk, key_risk_flag, and 'why_top_pick_could_lose' if warranted.
+            Return ONLY the updated JSON array matching the exact same schema.
+
+            [INITIAL HANDICAP JSON]
+            {json.dumps([candidate_race])}
+
+            [PARSED RACE {race_num} SHEET]
+            {parsed_sheet[:14000]}
+            """
+            try:
+              audit_tokens = recommended_max_output_tokens(model_name, models_by_id)
+              a_model = genai.GenerativeModel(
+                  model_name,
+                  system_instruction=system_instruction,
+                  generation_config={
+                      "response_mime_type": "application/json",
+                      "temperature": max(0.05, creativity_temp),
+                      "max_output_tokens": audit_tokens,
+                  },
+              )
+              a_resp = a_model.generate_content(audit_prompt)
+              if a_resp and a_resp.text:
+                a_obj = json.loads(repair_json(clean_json_string(a_resp.text)))
+                audited = unwrap_and_normalize_race(a_obj, race_num)
+                if len(audited.get("contenders", [])) >= 2:
+                  return audited
+            except Exception:
+              pass
+            return candidate_race
+
+          # Stage 1: Launch controlled 2-worker PDF parsing (avoids 429 burst throttling)
           raw_extracted_data = []
           progress_bar = st.progress(
               0,
@@ -1403,7 +1592,7 @@ with tab_handicap:
               for r_num in range(1, total_races + 1)
           }
 
-          # Stage 2: Deep Race-by-Race Handicapping with gemini-4-hydrogen
+          # Stage 2: Deep Race-by-Race Handicapping with user-selected model
           for race_num in range(1, total_races + 1):
             progress_bar.progress(
                 (race_num - 0.5) / total_races,
@@ -1413,9 +1602,9 @@ with tab_handicap:
                 ),
             )
             try:
-              parsed_race_sheet = parse_futures[race_num].result(timeout=65)
+              parsed_race_sheet, used_sliced_text = parse_futures[race_num].result(timeout=75)
             except Exception:
-              parsed_race_sheet = ""
+              parsed_race_sheet, used_sliced_text = "", False
 
             progress_bar.progress(
                 race_num / total_races,
@@ -1426,8 +1615,11 @@ with tab_handicap:
             )
 
             race_user_prompt = f"""
-                        [TASK] Deeply handicap Race {race_num} ONLY for {selected_track} using both the parsed race sheet below and the attached PDF.
+                        [TASK] Deeply handicap Race {race_num} ONLY for {selected_track}.
                         [TRACK PROFILE] {current_track_profile}
+                        [TODAY'S GOING / CONDITION] {effective_going_note}
+                        [OFF-THE-TURF] {ott_note}
+                        [LIVE OBSERVED CARD BIAS] {live_card_bias}
                         [OFFICIAL SCRATCHES & UPDATES]
                         {scratches if scratches.strip() else "No scratches provided."}
 
@@ -1435,35 +1627,27 @@ with tab_handicap:
                         {parsed_race_sheet if parsed_race_sheet else "Inspect attached PDF directly for Race " + str(race_num)}
 
                         [CRITICAL HANDICAPPING DIRECTIVES FOR RACE {race_num}]
-                            1. ANALYZE RACE {race_num} ONLY.
-                            2. SCRATCHES ARE ABSOLUTE: Fully ignore scratched horses listed above.
-                            3. OFF-TURF DIRECTIVE: If scratches/updates state 'all races off the turf', 'off turf', 'off-turf', or 'moved to dirt', treat ALL turf races as DIRT races! Re-evaluate contenders based on dirt speed figures, dirt past performances, and prioritize Main Track Only (MTO) entrants!
-                            4. MANDATORY FULL FIELD COVERAGE: You MUST extract and rank AT LEAST 5 to 6 CONTENDERS (or all active runners if field < 6) inside the 'contenders' array. NEVER return an empty 'contenders' array!
-                            5. ENFORCE OVERRIDE RULES:
-                            - Class Drop Elevator: If dropping from MSW ($75k+) or Allowance to MCL/CLM, set 'class_drop_bonus_applied': true and grant +10 points.
-                            - Post-Scratch Lone Speed: If scratches leave only ONE 'E' runner, set 'is_lone_speed': true, set 'pace_scenario_eval': 'Lone Speed (+6)', and grant +6 points.
-                            6. STRICT STRING SANITIZATION: NEVER use double quotes (") inside text string fields like 'handicapper_notes'. Use single quotes (') or omit them entirely to maintain valid JSON syntax.
+                            1. ANALYZE RACE {race_num} ONLY. Follow the regional rules in [MASTER HANDICAPPING RULES - {system_file}] strictly (never apply rules from other regions).
+                            2. SCRATCHES ARE ABSOLUTE: Completely exclude scratched horses listed above BEFORE evaluating pace map and barriers.
+                            3. MANDATORY FULL FIELD COVERAGE: Extract and score EVERY active contender (at least 5 to 8 runners, or the entire field if smaller) inside 'contenders'. NEVER return an empty 'contenders' array.
+                            4. INCLUDE ALL 6 PILLAR SCORES (speed_score, class_score, pace_fit_score, form_cycle_score, surface_distance_score, connections_score) + morning_line_odds + canonical running_style ('E', 'P', 'S', 'C') + trouble_trip_grade ('None', 'Grade A', 'Grade B') + bounce_risk (true/false) + 'why_top_pick_could_lose'.
+                            5. NO ARTIFICIAL SCORE INFLATION: Score each pillar honestly on 55-99. Python applies deterministic post-scratch pace bonuses, trouble-trip upgrades, bounce penalties, and track geometry — do NOT double-add +10/+6 on top!
+                            6. STRICT STRING SANITIZATION: NEVER use double quotes (") inside text string fields like 'handicapper_notes'. Use single quotes (') or omit them.
                         """
 
-            # Always include remote_file alongside the 3.8-flash parsed sheet so 4-hydrogen never misses runners
-            handicap_payload = [race_user_prompt, remote_file]
+            # When Stage 1 extracted clean text from an isolated race slice, avoid sending 40 unrelated PDF pages!
+            if used_sliced_text and len(parsed_race_sheet) >= 400:
+              handicap_payload = [race_user_prompt]
+            else:
+              handicap_payload = [race_user_prompt, get_remote_file()]
 
             normalized_race = None
             last_err = None
-            candidate_models = [
-                active_model_name,
-                "gemini-4-hydrogen",
-                "gemini-3.8-flash",
-                "gemini-3.7-flash",
-            ]
-            # Deduplicate while preserving order
-            seen_m = set()
-            ordered_models = [
-                m for m in candidate_models if not (m in seen_m or seen_m.add(m))
-            ]
+            ordered_models = handicap_fallback_chain
 
             for attempt in range(3):
               cur_model_name = ordered_models[min(attempt, len(ordered_models) - 1)]
+              cur_max_tokens = recommended_max_output_tokens(cur_model_name, models_by_id)
               try:
                 cur_model = genai.GenerativeModel(
                     cur_model_name,
@@ -1471,7 +1655,7 @@ with tab_handicap:
                     generation_config={
                         "response_mime_type": "application/json",
                         "temperature": creativity_temp,
-                        "max_output_tokens": 8192,
+                        "max_output_tokens": cur_max_tokens,
                     },
                 )
                 response = cur_model.generate_content(handicap_payload)
@@ -1489,10 +1673,21 @@ with tab_handicap:
 
                   candidate_race = unwrap_and_normalize_race(parsed_obj, race_num)
                   if len(candidate_race.get("contenders", [])) >= 2:
+                    if enable_devils_advocate:
+                      progress_bar.progress(
+                          race_num / total_races,
+                          text=f"🔍 Devil's Advocate auditing Race {race_num} of {total_races}...",
+                      )
+                      candidate_race = run_devils_advocate_pass(
+                          race_num, candidate_race, parsed_race_sheet, cur_model_name
+                      )
                     normalized_race = candidate_race
                     break
                   else:
                     last_err = f"Model returned {len(candidate_race.get('contenders', []))} contenders on attempt {attempt + 1}"
+                    # If text-only slice missed contenders, retry with full remote PDF
+                    if len(handicap_payload) == 1:
+                      handicap_payload = [race_user_prompt, get_remote_file()]
               except Exception as err:
                 last_err = err
                 err_str = str(err)
@@ -1509,92 +1704,23 @@ with tab_handicap:
           executor.shutdown(wait=False)
           progress_bar.empty()
 
-          # --- 4. TRACK WEIGHTS & RATING CALCULATOR ---
-          track_weights = {
-              "lone_speed_bonus": 3,
-              "trouble_trip_bonus": 2,
-              "sprint_route_bonus": -2,
-          }
-          try:
-            with open(
-                os.path.join(DATA_DIR, "optimized_weights.json"), "r"
-            ) as f:
-              all_weights = json.load(f)
-              if selected_track in all_weights:
-                track_weights = all_weights[selected_track]
-          except:
-            pass
+          # --- 4. CALIBRATED TRACK WEIGHTS & DETERMINISTIC QUANT ENGINE ---
+          track_weights = get_weights_for_track(selected_track)
+          parsed_scratches = parse_scratches_text(scratches)
 
-          def calculate_local_rating(features, barrier_num="", running_style="", race_surf="", race_dist="", field_size=0, track_cond=""):
-            try:
-              score = float(features.get("ai_holistic_score", 80))
-            except:
-              score = 80.0
-
-            class_drop = features.get("class_drop_bonus_applied", False)
-            if str(class_drop).lower() == "true" and score < 85:
-              score += 8.0
-
-            is_lone = str(features.get("is_lone_speed", "")).strip().lower()
-            if is_lone == "true":
-              score += float(track_weights.get("lone_speed_bonus", 3))
-
-            dist_trans = str(features.get("distance_transition", "")).strip()
-            if dist_trans == "Stretch-Out":
-              score += float(track_weights.get("sprint_route_bonus", -2))
-
-            trip = str(features.get("trouble_trip", "")).strip()
-            if trip == "Grade A":
-              score += float(track_weights.get("trouble_trip_bonus", 2))
-            elif trip == "Grade B":
-              score += float(track_weights.get("trouble_trip_bonus", 1))
-
-            # --- TRACK SPECIFIC BIAS CALIBRATION (Del Mar, Saratoga & Goodwood) ---
-            track_clean = str(selected_track).lower()
-            bar_int = int(barrier_num) if str(barrier_num).isdigit() else 0
-
-            # 1. Outer Barrier Draw Penalty & Inner Rail Bonus
-            if bar_int >= 7:
-              if "del mar" in track_clean or "saratoga" in track_clean:
-                score -= 4.0
-            elif bar_int >= 1 and bar_int <= 3:
-              if "del mar" in track_clean:
-                score += 3.0
-
-            # 2. Saratoga Dirt Speed & Class Elevator
-            if "saratoga" in track_clean and "dirt" in str(race_surf).lower():
-              if str(class_drop).lower() == "true":
-                score += 3.0
-
-            # 3. Goodwood Long-Distance Stamina & Large Handicap Traffic Rules
-            if "goodwood" in track_clean:
-              d_lower = str(race_dist).lower()
-              if any(k in d_lower for k in ["1 1/4", "1 1/2", "2 mile", "1 3/4", "10f", "12f", "14f", "16f"]):
-                score += 4.0 # Long Distance Class & Stamina Boost
-              if field_size >= 14:
-                score -= 2.5 # Large handicap field traffic penalty
-
-            # 4. Wolverhampton Tapeta Short Straight & Short Chute Draw Rules
-            if "wolverhampton" in track_clean or "wolv" in track_clean:
-              if bar_int >= 8:
-                score -= 4.0 # Wide draw penalty into sharp turn
-              elif bar_int >= 1 and bar_int <= 4:
-                score += 3.0 # Inside rail advantage on Tapeta
-              if str(running_style).upper() in ["E", "P", "LEADER", "PRESSER"]:
-                score += 3.5 # Tapeta short home-straight advantage
-              elif str(running_style).upper() in ["C", "CLOSER"]:
-                score -= 2.5 # Deep closers penalized on short run-in
-
-            # 5. Sloppy / Muddy Track Adjustments
-            tc_clean = str(track_cond).lower()
-            if any(k in tc_clean for k in ["sloppy", "muddy", "sealed"]):
-              r_style = str(running_style).upper()
-              if r_style in ["E", "LEADER", "EARLY"] and bar_int >= 1 and bar_int <= 4:
-                score += 6.0 # Inside rail speed / kickback avoidance bonus
-              elif r_style in ["C", "CLOSER"]:
-                score -= 4.0 # Deep closer penalty on sealed wet main tracks
-
-            return round(score, 1)
+          # Resolve real track condition for card metadata
+          detected_conds = [
+              str(r.get("track_condition", "")).strip()
+              for r in raw_extracted_data
+              if str(r.get("track_condition", "")).strip()
+          ]
+          resolved_track_cond = (
+              selected_going
+              if selected_going != "Auto-Detect from PDF"
+              else (detected_conds[0] if detected_conds else "Standard")
+          )
+          if off_turf_toggle and "off turf" not in resolved_track_cond.lower():
+            resolved_track_cond = f"{resolved_track_cond} (Off Turf)"
 
           # --- 5. POST-PROCESSING MASTER ACCUMULATOR ---
           data = {
@@ -1603,87 +1729,174 @@ with tab_handicap:
                       selected_track if selected_track != "Unknown" else "Track"
                   ),
                   "date": datetime.today().strftime("%Y-%m-%d"),
-                  "track_condition": "Standard",
+                  "track_condition": resolved_track_cond,
+                  "live_bias": live_card_bias,
+                  "ai_model": active_model_name,
+                  "parser_model": active_parser_name,
               },
               "races": [],
           }
 
           for race in raw_extracted_data:
-            is_global_off_turf = any(k in scratches.lower() for k in ["off the turf", "off turf", "off-turf", "moved to dirt"])
+            r_num_val = race.get("race_number", 0)
+            is_global_off_turf = off_turf_toggle or any(
+                k in scratches.lower()
+                for k in ["off the turf", "off turf", "off-turf", "moved to dirt"]
+            )
+            raw_dist_surf = str(race.get("distance_surface", ""))
             raw_surf = (
-                race.get("distance_surface", "").split(" ")[-1]
-                if " " in race.get("distance_surface", "")
+                raw_dist_surf.split(" ")[-1]
+                if " " in raw_dist_surf
                 else ""
             )
-            parsed_surf = "Dirt" if (is_global_off_turf and "turf" in raw_surf.lower()) or "dirt" in raw_surf.lower() else raw_surf
+            if is_global_off_turf and "turf" in raw_dist_surf.lower():
+              parsed_surf = "Dirt"
+            elif "dirt" in raw_dist_surf.lower():
+              parsed_surf = "Dirt"
+            elif "turf" in raw_dist_surf.lower():
+              parsed_surf = "Turf"
+            elif any(k in raw_dist_surf.lower() for k in ["tapeta", "poly", "synth", "awt"]):
+              parsed_surf = "Synthetic"
+            elif "sand" in raw_dist_surf.lower():
+              parsed_surf = "Sand"
+            elif "pace" in raw_dist_surf.lower():
+              parsed_surf = "Pace"
+            elif "trot" in raw_dist_surf.lower():
+              parsed_surf = "Trot"
+            else:
+              parsed_surf = raw_surf or "Standard"
+
+            # Deterministic Scratch Purger (guarantees zero scratched runners slip through!)
+            active_contenders, purged_scratches = filter_scratched_contenders(
+                race.get("contenders", []), r_num_val, parsed_scratches
+            )
+            if purged_scratches:
+              st.caption(f"🚫 Race {r_num_val}: Deterministically excluded scratched runner(s): {', '.join(purged_scratches)}")
+
+            # Deterministic Post-Scratch Pace Map
+            pace_map = analyze_race_pace_map(
+                active_contenders,
+                race_dist=raw_dist_surf,
+                race_surf=parsed_surf,
+            )
+
+            race_cond_context = f"{resolved_track_cond} {race.get('track_condition', '')} {scratches} {raw_dist_surf}"
+            is_sloppy_or_ott = is_global_off_turf or any(
+                k in race_cond_context.lower()
+                for k in ["sloppy", "muddy", "sealed", "heavy 8", "heavy 9", "heavy 10", "off the turf", "off-turf", "off turf"]
+            )
 
             new_race = {
-                "number": race.get("race_number", 0),
-                "distance": race.get("distance_surface", ""),
+                "number": r_num_val,
+                "distance": raw_dist_surf,
                 "surface": parsed_surf,
                 "confidence_level": race.get("confidence_level", "Medium"),
+                "pace_map": pace_map,
+                "why_top_pick_could_lose": str(race.get("why_top_pick_could_lose", "") or "").strip(),
+                "is_sloppy_or_ott": is_sloppy_or_ott,
                 "raw_features_dump": race,
                 "selections": [],
                 "all_contenders": [],
             }
 
             scored_contenders = []
-            for horse in race.get("contenders", []):
-              feats = horse.get("features", {})
-              prog_num = str(
-                  horse.get("program_number", horse.get("number", ""))
-              )
-              barrier_num = str(horse.get("barrier", ""))
-              running_style = feats.get("running_style", "")
+            for horse in active_contenders:
+              feats = horse.get("features", {}) if isinstance(horse.get("features"), dict) else {}
+              prog_num = str(horse.get("program_number", horse.get("number", ""))).strip()
+              barrier_num = str(horse.get("barrier", "")).strip()
+              canon_style = normalize_running_style(feats.get("running_style", ""))
+              feats["running_style"] = canon_style
 
-              rating = calculate_local_rating(
+              # Sync deterministic lone-speed flag from Python post-scratch pace map
+              is_det_lone = (
+                  pace_map.get("scenario") == "Lone Speed"
+                  and prog_num
+                  and prog_num == str(pace_map.get("lone_speed_num", ""))
+              )
+              if is_det_lone:
+                feats["is_lone_speed"] = True
+
+              rating, breakdown = calculate_composite_rating(
                   feats,
+                  track_name=selected_track,
+                  track_weights=track_weights,
+                  pace_map=pace_map,
+                  program_num=prog_num,
                   barrier_num=barrier_num,
-                  running_style=running_style,
-                  race_surf=new_race["surface"],
-                  race_dist=new_race["distance"],
-                  field_size=len(race.get("contenders", [])),
-                  track_cond=scratches + " " + race.get("distance_surface", "")
+                  race_surf=parsed_surf,
+                  race_dist=raw_dist_surf,
+                  field_size=len(active_contenders),
+                  track_cond=race_cond_context,
+                  is_off_turf=is_global_off_turf,
+                  live_bias=live_card_bias,
+                  track_profile=current_track_profile,
               )
+
               ai_notes = horse.get("handicapper_notes", "No notes provided.")
+              ml_odds = str(horse.get("morning_line_odds", "") or "").strip()
+              bounce_risk = str(feats.get("bounce_risk", "")).strip().lower() == "true"
+              risk_flag = str(feats.get("key_risk_flag", "") or "").strip()
 
-              prog_num = str(
-                  horse.get("program_number", horse.get("number", ""))
-              )
-              barrier_num = str(horse.get("barrier", ""))
-
-              reason = f"{ai_notes}"
-              tags = []
+              tags = [f"Style: {canon_style}"]
               if str(feats.get("class_drop_bonus_applied")).lower() == "true":
                 tags.append("🔻 Class Drop")
-              if str(feats.get("is_lone_speed")).lower() == "true":
+              if is_det_lone:
                 tags.append("🔥 Lone Speed")
-              if (
-                  feats.get("trouble_trip")
-                  and feats.get("trouble_trip") != "None"
-              ):
-                tags.append(f"⚠️ {feats.get('trouble_trip')}")
-              if (
-                  feats.get("distance_transition")
-                  and feats.get("distance_transition") != "None"
-              ):
-                tags.append(f"📏 {feats.get('distance_transition')}")
-
-              if tags:
-                reason += f" | <i>{' • '.join(tags)}</i>"
+              trip_lbl = str(feats.get("trouble_trip_grade", feats.get("trouble_trip", "")) or "").strip()
+              if trip_lbl and trip_lbl.lower() not in {"none", "n/a"}:
+                tags.append(f"⚠️ Trip: {trip_lbl[:35]}")
+              dist_t = str(feats.get("distance_transition", "") or "").strip()
+              if dist_t and dist_t.lower() not in {"none", "n/a"}:
+                tags.append(f"📏 {dist_t}")
+              if bounce_risk:
+                tags.append("📉 Bounce Risk")
+              elif risk_flag and risk_flag.lower() not in {"none", "n/a"}:
+                tags.append(f"🚩 {risk_flag}")
 
               scored_contenders.append({
                   "number": prog_num,
                   "barrier": barrier_num,
                   "name": horse.get("horse_name", "Unknown"),
                   "rating": rating,
-                  "reason": reason,
+                  "ml_odds": ml_odds,
+                  "running_style": canon_style,
+                  "bounce_risk": bounce_risk,
+                  "score_breakdown": breakdown,
+                  "features": feats,
+                  "_base_notes": ai_notes,
+                  "_tags": tags,
+                  "reason": ai_notes,
               })
 
             scored_contenders.sort(key=lambda x: x["rating"], reverse=True)
 
+            # Compute Softmax Win Probabilities, Fair Odds, Value Overlays & False Favorites
+            scored_contenders, value_summary = compute_field_probabilities_and_value(scored_contenders)
+
+            # Compute exact rating gap & Solo Lock / Best Bet flags
+            top_r = float(scored_contenders[0]["rating"]) if len(scored_contenders) >= 1 else 0.0
+            r2_r = float(scored_contenders[1]["rating"]) if len(scored_contenders) >= 2 else 0.0
+            race_gap = round(top_r - r2_r, 1)
+            lock_thresh = 7.0 if is_sloppy_or_ott else 5.0
+            race_has_solo_lock = (top_r >= 90.0 and race_gap >= lock_thresh)
+            race_has_best_bet = (race_gap >= 3.0 and not race_has_solo_lock)
+
+            # Finalize rich HTML reasoning strings (also renders beautifully in React RaceCard.jsx!)
+            for idx_sc, sc in enumerate(scored_contenders):
+              sc["is_solo_lock"] = (idx_sc == 0 and race_has_solo_lock)
+              sc["is_best_bet"] = (idx_sc == 0 and race_has_best_bet)
+              tags_all = list(sc.pop("_tags", []))
+              base_notes = sc.pop("_base_notes", sc["reason"])
+              prob_str = f"Win {sc.get('win_prob', 0):.0f}% | Fair {sc.get('fair_odds', '')}"
+              if sc.get("ml_odds"):
+                prob_str += f" vs ML {sc['ml_odds']}"
+              if sc.get("value_tag") and sc["value_tag"] != "Fair Price":
+                tags_all.insert(0, sc["value_tag"])
+              tags_all.append(prob_str)
+              sc["reason"] = f"{base_notes} | <i>{' • '.join(tags_all)}</i>"
+
             danger_horse = {}
-            for horse in race.get("contenders", []):
+            for horse in active_contenders:
               if (
                   str(horse.get("features", {}).get("is_danger_horse", ""))
                   .strip()
@@ -1697,20 +1910,25 @@ with tab_handicap:
                     break
                 break
 
-            if not danger_horse and len(scored_contenders) >= 2:
-              if (
-                  scored_contenders[0]["rating"]
-                  - scored_contenders[1]["rating"]
-              ) <= 5.0:
+            # Prefer strongest non-top-pick Value Overlay as Danger Horse if LLM didn't pick one
+            if not danger_horse:
+              best_ov = value_summary.get("best_overlay")
+              if best_ov and len(scored_contenders) >= 1 and best_ov.get("number") != scored_contenders[0].get("number"):
+                danger_horse = best_ov
+              elif len(scored_contenders) >= 2 and race_gap <= 5.0:
                 danger_horse = scored_contenders[1]
 
             new_race["all_contenders"] = scored_contenders
             new_race["selections"] = scored_contenders[:5]
             new_race["danger_horse"] = danger_horse
+            new_race["value_summary"] = value_summary
+            new_race["rating_gap"] = race_gap
+            new_race["has_solo_lock"] = race_has_solo_lock
+            new_race["has_best_bet"] = race_has_best_bet
 
-            # --- DYNAMIC BETTING STRATEGY ENGINE (Variance Widening on Sloppy / OTT Cards) ---
-            is_sloppy_or_ott = is_global_off_turf or any(k in (scratches + " " + race.get("distance_surface", "")).lower() for k in ["sloppy", "muddy", "sealed", "off the turf", "off-turf", "off turf"])
+            # --- DYNAMIC VALUE-AWARE BETTING STRATEGY ENGINE ---
             new_race["exotic_strategy"] = generate_dynamic_wagers(new_race, is_sloppy_or_ott=is_sloppy_or_ott)
+            new_race["strategy"] = re.sub(r"<[^>]+>", " ", new_race["exotic_strategy"]).replace("  ", " ").strip()
             data["races"].append(new_race)
 
           # --- 6. ADVANCED DAILY DOUBLE SCANNER ---
@@ -1836,14 +2054,26 @@ with tab_handicap:
             dang = race.get("danger_horse") or {}
             strat_str = str(race.get("exotic_strategy", "")).replace("#$", "#")
 
+            p1_r = float(selections[0].get("rating") or 0.0) if selections[0].get("rating") is not None else None
+            p2_r = float(selections[1].get("rating") or 0.0) if selections[1].get("rating") is not None else None
+            p3_r = float(selections[2].get("rating") or 0.0) if selections[2].get("rating") is not None else None
+            p4_r = float(selections[3].get("rating") or 0.0) if selections[3].get("rating") is not None else None
+            r_gap = float(race.get("rating_gap", round((p1_r or 0.0) - (p2_r or 0.0), 1)))
+            has_lock_int = 1 if race.get("has_solo_lock") else 0
+            has_best_int = 1 if race.get("has_best_bet") else 0
+
             c.execute(
                 """
                         INSERT INTO predictions (
                             date, track, race_number, distance, surface, condition,
-                            p1_num, p1_barrier, p1_name, p1_reason, p2_num, p2_barrier, p2_name, p2_reason,
-                            p3_num, p3_barrier, p3_name, p3_reason, p4_num, p4_barrier, p4_name, p4_reason,
-                            danger_num, danger_barrier, danger_name, danger_reason, confidence, ai_model, temperature, raw_features, exotic_strategy
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            p1_num, p1_barrier, p1_name, p1_reason, p1_rating,
+                            p2_num, p2_barrier, p2_name, p2_reason, p2_rating,
+                            p3_num, p3_barrier, p3_name, p3_reason, p3_rating,
+                            p4_num, p4_barrier, p4_name, p4_reason, p4_rating,
+                            danger_num, danger_barrier, danger_name, danger_reason,
+                            rating_gap, has_best_bet, has_solo_lock,
+                            confidence, ai_model, temperature, raw_features, exotic_strategy
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                 (
                     clean_date_str,
@@ -1856,24 +2086,31 @@ with tab_handicap:
                     selections[0].get("barrier", ""),
                     selections[0].get("name", "N/A"),
                     selections[0].get("reason", "N/A"),
+                    p1_r,
                     selections[1].get("number", ""),
                     selections[1].get("barrier", ""),
                     selections[1].get("name", ""),
                     selections[1].get("reason", ""),
+                    p2_r,
                     selections[2].get("number", ""),
                     selections[2].get("barrier", ""),
                     selections[2].get("name", ""),
                     selections[2].get("reason", ""),
+                    p3_r,
                     selections[3].get("number", ""),
                     selections[3].get("barrier", ""),
                     selections[3].get("name", ""),
                     selections[3].get("reason", ""),
+                    p4_r,
                     dang.get("number", ""),
                     dang.get("barrier", ""),
                     dang.get("name", ""),
                     dang.get("reason", ""),
+                    r_gap,
+                    has_best_int,
+                    has_lock_int,
                     race.get("confidence_level", ""),
-                    target_model,
+                    meta.get("ai_model", target_model),
                     creativity_temp,
                     json.dumps(race.get("raw_features_dump", {})),
                     strat_str,
@@ -2066,27 +2303,19 @@ with tab_analytics:
         )
 
         def parse_win_strategy(row):
-          text_context = (
-              str(row.get("exotic_strategy", ""))
-              + " "
-              + str(row.get("raw_features", ""))
-              + " "
-              + str(row.get("p1_reason", ""))
-          ).replace("#$", "#").upper()
+          # Inspect ONLY exotic_strategy (not horse notes, so words like 'passing lane' never falsely trigger PASS!)
+          strat_text = str(row.get("exotic_strategy", "") or "").replace("#$", "#").upper()
 
-          if (
-              "PASS WIN WAGER" in text_context
-              or "PASS WIN WAGERS" in text_context
-              or "PASS" in text_context
-          ):
+          if "PASS WIN WAGER" in strat_text or "PASS WIN WAGERS" in strat_text or "WIN:</b> PASS" in strat_text:
             return 0.0, 0.0
 
-          elif "STRONG $10 WIN" in text_context or "$10 WIN" in text_context:
-            stake = 10.0
-            ret = (row["win_payout"] / 2.0 * 10.0) if row["top_pick_win"] else 0.0
+          m_win = re.search(r"\$(\d+(?:\.\d+)?)\s+WIN\b", strat_text)
+          if m_win:
+            stake = float(m_win.group(1))
+            ret = (row["win_payout"] / 2.0 * stake) if row["top_pick_win"] else 0.0
             return stake, ret
 
-          elif "$4 WIN / $6 PLACE" in text_context:
+          if "$4 WIN / $6 PLACE" in strat_text:
             stake = 10.0
             ret = 0.0
             if row["top_pick_win"]:
@@ -2102,40 +2331,40 @@ with tab_analytics:
               ret += p2_pay / 2.0 * 6.0
             return stake, ret
 
-          else:
-            stake = 2.0
-            ret = row["win_payout"] if row["top_pick_win"] else 0.0
-            return stake, ret
+          stake = 2.0
+          ret = row["win_payout"] if row["top_pick_win"] else 0.0
+          return stake, ret
 
         def parse_ex_strategy(row):
-          text_context = (
-              str(row.get("exotic_strategy", ""))
-              + " "
-              + str(row.get("raw_features", ""))
-          ).replace("#$", "#").upper()
+          strat_text = str(row.get("exotic_strategy", "") or "").replace("#$", "#").upper()
 
-          if "EXACTA BOX" in text_context:
-            stake = 6.0
-            hit = row["exacta_hit"] or row["exacta_top3_hit"]
-            ret = row["exacta_payout"] if hit else 0.0
-            return stake, ret
-
-          elif "EXACTA KEY" in text_context:
-            stake = 2.0
-            ret = row["exacta_payout"] if row["exacta_hit"] else 0.0
-            return stake, ret
-
-          elif (
-              "EXACTA: NO BET" in text_context
-              or "NO BET" in text_context
-              and "EXACTA" not in text_context
-          ):
+          if "EXACTA: NO BET" in strat_text:
             return 0.0, 0.0
 
-          else:
-            stake = 2.0
-            ret = row["exacta_payout"] if row["exacta_hit"] else 0.0
+          if "EXACTA KEY" in strat_text:
+            m_cost = re.search(r"EXACTA KEY.*?\[\$(\d+(?:\.\d+)?)\s+TOTAL", strat_text)
+            m_unit = re.search(r"\$(\d+(?:\.\d+)?)\s+EXACTA KEY", strat_text)
+            unit = float(m_unit.group(1)) if m_unit else 2.0
+            stake = float(m_cost.group(1)) if m_cost else (unit * 2.0)
+            hit = (
+                str(row["win_num"]).strip() == str(row["p1_num"]).strip()
+                and str(row["place_num"]).strip() in [str(row["p2_num"]).strip(), str(row["p3_num"]).strip(), str(row["danger_num"]).strip()]
+            )
+            ret = (row["exacta_payout"] / 2.0 * unit) if hit else 0.0
             return stake, ret
+
+          if "EXACTA BOX" in strat_text:
+            m_cost = re.search(r"EXACTA BOX.*?\[\$(\d+(?:\.\d+)?)\s+TOTAL", strat_text)
+            m_unit = re.search(r"\$(\d+(?:\.\d+)?)\s+EXACTA BOX", strat_text)
+            unit = float(m_unit.group(1)) if m_unit else 2.0
+            stake = float(m_cost.group(1)) if m_cost else (unit * 6.0)
+            hit = row["exacta_hit"] or row["exacta_top3_hit"]
+            ret = (row["exacta_payout"] / 2.0 * unit) if hit else 0.0
+            return stake, ret
+
+          stake = 2.0
+          ret = row["exacta_payout"] if row["exacta_hit"] else 0.0
+          return stake, ret
 
         def parse_tri_strategy(row):
           text_context = (
@@ -2351,6 +2580,75 @@ with tab_analytics:
                   "Danger Win",
                   "Win ROI",
               ]],
+              use_container_width=True,
+              hide_index=True,
+          )
+
+        st.markdown("---")
+        col_c, col_d = st.columns(2)
+
+        with col_c:
+          st.subheader("By AI Model")
+          model_df = display_df.copy()
+          model_df["ai_model_clean"] = model_df["ai_model"].fillna("Legacy / Unknown").astype(str).replace("", "Legacy / Unknown")
+          model_stats = (
+              model_df.groupby("ai_model_clean")
+              .agg(
+                  Races=("top_pick_win", "count"),
+                  Top_Pick_Win=("top_pick_win", "mean"),
+                  Exacta_Top3=("exacta_top3_hit", "mean"),
+                  Win_Returned=("win_returned", "sum"),
+                  Win_Staked=("win_staked", "sum"),
+              )
+              .reset_index()
+              .sort_values("Races", ascending=False)
+          )
+          model_stats["Top Pick Win"] = (model_stats["Top_Pick_Win"] * 100).round(1).astype(str) + "%"
+          model_stats["Top3 Ex %"] = (model_stats["Exacta_Top3"] * 100).round(1).astype(str) + "%"
+          model_stats["Win ROI"] = model_stats.apply(
+              lambda x: (
+                  f"{(((x['Win_Returned'] - x['Win_Staked']) / x['Win_Staked']) * 100):+.1f}%"
+                  if x["Win_Staked"] > 0
+                  else "0.0%"
+              ),
+              axis=1,
+          )
+          st.dataframe(
+              model_stats[["ai_model_clean", "Races", "Top Pick Win", "Top3 Ex %", "Win ROI"]].rename(columns={"ai_model_clean": "Model"}),
+              use_container_width=True,
+              hide_index=True,
+          )
+
+        with col_d:
+          st.subheader("By Rating Gap Tier")
+          gap_df = display_df.copy()
+          gap_vals = pd.to_numeric(gap_df.get("rating_gap", 0.0), errors="coerce").fillna(0.0)
+          gap_df["gap_tier"] = gap_vals.apply(
+              lambda g: "🔥🔥 Solo Lock (+5.0+)" if g >= 5.0 else ("🔥 Best Bet (+3.0–4.9)" if g >= 3.0 else ("Standard (+1.0–2.9)" if g >= 1.0 else "Tight (< +1.0)"))
+          )
+          gap_stats = (
+              gap_df.groupby("gap_tier")
+              .agg(
+                  Races=("top_pick_win", "count"),
+                  Top_Pick_Win=("top_pick_win", "mean"),
+                  ITM=("top_pick_board", "mean"),
+                  Win_Returned=("win_returned", "sum"),
+                  Win_Staked=("win_staked", "sum"),
+              )
+              .reset_index()
+          )
+          gap_stats["Top Pick Win"] = (gap_stats["Top_Pick_Win"] * 100).round(1).astype(str) + "%"
+          gap_stats["ITM %"] = (gap_stats["ITM"] * 100).round(1).astype(str) + "%"
+          gap_stats["Win ROI"] = gap_stats.apply(
+              lambda x: (
+                  f"{(((x['Win_Returned'] - x['Win_Staked']) / x['Win_Staked']) * 100):+.1f}%"
+                  if x["Win_Staked"] > 0
+                  else "0.0%"
+              ),
+              axis=1,
+          )
+          st.dataframe(
+              gap_stats[["gap_tier", "Races", "Top Pick Win", "ITM %", "Win ROI"]].rename(columns={"gap_tier": "Rating Gap Tier"}),
               use_container_width=True,
               hide_index=True,
           )
@@ -2776,7 +3074,7 @@ with st.sidebar:
     with st.spinner("Running optimizer script... Please wait."):
       try:
         result = subprocess.run(
-            ["python", "run_optimizer.py"],
+            [sys.executable, os.path.join(BASE_DIR, "run_optimizer.py")],
             capture_output=True,
             text=True,
             check=True,

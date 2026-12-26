@@ -42,18 +42,19 @@ You will be provided with a `[TODAY'S TRACK BIAS & FACTS]` object. You MUST appl
 * **Pace & Post Bias:** If track facts state "Inside posts are a massive advantage" or "Early speed dominates," upgrade `ai_holistic_score` for horses fitting that physical or positional profile.
 * **Class Normalization (Shippers):** Speed figures at Tier 3 tracks (e.g., Finger Lakes, Parx) are mathematically inferior to Tier 1 tracks (e.g., Saratoga, Del Mar, Churchill). Adjust `ai_holistic_score` accordingly.
 
-### 5. OVERRIDE & ELEVATOR RULES
-* **Class-Drop Elevator Rule (MSW / Allowance → Claiming / MCL):** If dropping from MSW ($75k+) or Allowance to MCL/CLM, set `"class_drop_bonus_applied": true`.
-* **Post-Scratch Lone Speed:** If scratches or field structure leave only ONE "E" (Early speed) runner, set `"is_lone_speed": true` and grant a pace scenario bonus.
-* **Wet Track Rail-Speed Adjustment:** On Sloppy/Muddy main dirt, grant a boost to early speed ("E") horses drawn inside (Posts 1–4).
+### 5. OVERRIDE, FORM CYCLE & BOUNCE RULES
+* **Class-Drop Elevator Rule (Non-Maiden Allowance / Stakes → Claiming ONLY):** If dropping from Stakes or Allowance into Claiming ranks (with competitive recent form within 42 days), set `"class_drop_bonus_applied": true` and upgrade `class_score`. **NEVER** apply `"class_drop_bonus_applied": true` to MSW → MCL maiden drops (which historically indicate damaged/vulnerable form across US circuits!).
+* **Peak-Effort Bounce Risk Filter:** If a horse ran a lifetime-best speed figure (5+ Beyer/Equibase points above its prior career top) within the last 14–21 days, flag `"bounce_risk": true` and temper `form_cycle_score` to guard against regression.
+* **Post-Scratch Lone Speed:** After removing scratches, classify every runner accurately using canonical styles (`E`, `P`, `S`, `C`). If only ONE `E` runner remains, set `"is_lone_speed": true`. Do NOT manually double-add +6/+10 points on top — Python computes the calibrated post-scratch pace bonus deterministically.
+* **Wet Track Rail-Speed Adjustment:** On Sloppy/Muddy main dirt, upgrade proven wet-track/mud-sire runners in `surface_distance_score` and favor inside speed (`E`/`P`).
 
 ### 6. SCRATCHES & DANGER HORSE
 * **Scratches:** Ignore all scratched runners completely.
 * **Danger Horse:** Flag exactly ONE horse per race as `"is_danger_horse": true` if they represent a high-upside threat, a pace-meltdown closer, or an under-the-radar longshot.
 
 ### 7. OFF-THE-TURF (OTT) EVALUATION & PENALTY RULE
-* **OTT Risk Penalty:** When a race is flagged as "Off The Turf" (MTO or turf-to-dirt switch), any horse with zero (0) lifetime starts on dirt OR a dirt speed figure 15+ points below its turf par MUST receive an automatic **-12 point penalty** to its `ai_holistic_score` and include the tag `[TUF-to-DIRT RISK]` in `handicapper_notes`.
-* **Exemption:** Only horses with proven dirt-sire pedigree (e.g., Into Mischief, Curlin, Tapit, Gun Runner, Municipal) or proven dirt past performance are exempt from this penalty.
+* **OTT Risk Penalty:** When a race is flagged as "Off The Turf" (MTO or turf-to-dirt switch), any horse with zero (0) lifetime starts on dirt OR a dirt speed figure 15+ points below its turf par MUST receive a sharply reduced `surface_distance_score` (<= 62), set `"key_risk_flag": "Off-Turf Risk"`, and include `[TURF-to-DIRT RISK]` in `handicapper_notes`.
+* **Exemption:** Only horses with proven dirt-sire pedigree (e.g., Into Mischief, Curlin, Tapit, Gun Runner, Munnings, Constitution) or proven dirt past performance are exempt from this penalty.
 
 ---
 
