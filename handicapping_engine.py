@@ -362,11 +362,20 @@ def load_weights_for_track(track_name, weights_path):
 # 3. DETERMINISTIC SCRATCH PARSER & FILTER
 # ==========================================
 
+_CHANGE_WORDS = re.compile(
+    r"\b(?:changed? to|weight carried|overweight|jockey|rider|blinkers|equipment|medication|gear|first[\- ]time)\b", re.IGNORECASE
+)
+_SCRATCH_WORDS = re.compile(r"\b(?:scr|scratch|scratched|scratching|late scratching|non[\-\s]?runner)\b", re.IGNORECASE)
+# "#2   Rollofthesoul   Scratched - Veterinarian   1:30 PM ET", copied from Equibase's changes page
+_PASTED_SCRATCH_RE = re.compile(r"^#\s*(\d{1,2}[A-Za-z]?)\s+(.+?)\s+Scratched\b", re.IGNORECASE)
+
+
 def parse_scratches_text(scratches_text):
     """
     Parses user-entered scratches into race-indexed program numbers and horse names.
     Supports formats like:
       'R1: 2, 5' | 'Race 3 - #4, #7' | 'R4 #6 Credit Risk' | 'Scratch #9'
+    and Equibase's changes page pasted whole. Weight, rider and gear changes are not scratches.
     Does NOT misread track condition notes like 'Rail out 6m' or 'Heavy 8'.
     """
     by_race_nums = {}   # int race_num -> set of program number strings
@@ -376,8 +385,8 @@ def parse_scratches_text(scratches_text):
     if not scratches_text or not scratches_text.strip():
         return {"by_race_nums": by_race_nums, "by_race_names": by_race_names, "global_names": global_names}
 
-    # Split on newlines or semicolons
-    lines = re.split(r"[\r\n;]+", scratches_text)
+    # Split on newlines, semicolons, and "|" before another race ("R1: 2, 5 | R3: #4")
+    lines = re.split(r"[\r\n;]+|\|(?=\s*(?:race|r)\s*[:#]?\s*\d)", scratches_text, flags=re.IGNORECASE)
     current_race = None
 
     for raw_line in lines:
@@ -392,8 +401,22 @@ def parse_scratches_text(scratches_text):
             if not re.search(r"\b(?:scr|scratch|out|nr)\b", low):
                 continue
 
+        # Heading on Equibase's changes page: "Race: 2   Changes   Time Posted"
+        page_heading = re.match(r"^race:\s*(\d{1,2})\b(?:\s+changes\b.*)?$", line, re.IGNORECASE)
+        if page_heading:
+            current_race = int(page_heading.group(1))
+            continue
+        pasted = _PASTED_SCRATCH_RE.match(line)
+        if pasted and current_race is not None:
+            by_race_nums.setdefault(current_race, set()).add(pasted.group(1).upper())
+            by_race_names.setdefault(current_race, set()).add(re.sub(r"\s+", " ", pasted.group(2)).strip().lower())
+            continue
+        if low.startswith("scratch reason") or (_CHANGE_WORDS.search(line) and not _SCRATCH_WORDS.search(line)):
+            continue
+        line = re.sub(r"\b\d{1,2}[:.]\d{2}\s*(?:am|pm)\b(?:\s*[A-Z]{2,4}\b)?", " ", line, flags=re.IGNORECASE).strip()
+
         # Detect race header(s) on this line: "R1:", "Race 2 -", "Race #3:"
-        race_match = re.match(r"^(?:race\s*#?|r)\s*(\d{1,2})\b\s*[:\-\.]?\s*(.*)$", line, re.IGNORECASE)
+        race_match = re.match(r"^(?:race\s*:?\s*#?|r)\s*(\d{1,2})\b\s*[:\-\.]?\s*(.*)$", line, re.IGNORECASE)
         if race_match:
             current_race = int(race_match.group(1))
             rest = race_match.group(2).strip()
@@ -440,6 +463,20 @@ def parse_scratches_text(scratches_text):
         "by_race_names": by_race_names,
         "global_names": global_names,
     }
+
+
+def describe_scratches(parsed_scratches):
+    """One line saying which scratches were understood, or "" when there were none."""
+    nums = parsed_scratches.get("by_race_nums", {})
+    names = parsed_scratches.get("by_race_names", {})
+    parts = []
+    for race in sorted(set(nums) | set(names)):
+        ordered = sorted(nums.get(race, set()), key=lambda n: (int(re.match(r"\d+", n).group()), n))
+        who = ", ".join(f"#{n}" for n in ordered) or ", ".join(sorted(names[race]))
+        parts.append(f"R{race}: {who}")
+    if parsed_scratches.get("global_names"):
+        parts.append("any race: " + ", ".join(sorted(parsed_scratches["global_names"])))
+    return " · ".join(parts)
 
 
 def filter_scratched_contenders(contenders, race_num, parsed_scratches):
