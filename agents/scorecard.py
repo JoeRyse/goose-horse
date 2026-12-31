@@ -3,7 +3,7 @@
 Scores saved picks against Betfair's published Australian and NZ results, one line per
 app version, so a change to app2.py can be judged on races it had not seen.
 
-Only picks saved before the race started count. $1 win bets at Betfair starting price,
+Only the last pick saved before the race started counts. $1 win bets at Betfair starting price,
 before commission. Betfair publishes each month's file early in the following month.
 Reads the database, never writes to it.
 
@@ -20,9 +20,13 @@ import sqlite3
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+import sys
 from zoneinfo import ZoneInfo
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import track_record  # noqa: E402
+
 DB_PATH = os.path.join(ROOT, "logs", "master_betting_history.db")
 CACHE_DIR = os.path.join(ROOT, "scratch", "betfair")  # git-ignored
 RESULTS_URL = "https://betfair-datascientists.github.io/data/assets/ANZ_Thoroughbreds_{}.csv"
@@ -34,10 +38,10 @@ def key(name):
 
 
 def load_picks(db_path, since):
-    """First save of each race under each version, keyed (date, track, race, version)."""
+    """Every save of each race as (date, version, row), newest first."""
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
-    picks = {}
+    picks = []
     for row in conn.execute(
         "SELECT * FROM predictions WHERE raw_features IS NOT NULL AND date >= ? ORDER BY timestamp, id", (since,)
     ):
@@ -45,9 +49,16 @@ def load_picks(db_path, since):
         version = r.get("engine_version") or f"untagged ({r.get('ai_model') or 'unknown model'})"
         if r.get("engine_version"):
             version = f"{version} ({r.get('ai_model')})"
-        picks.setdefault((r["date"], r["track"], r["race_number"], version), r)
+        picks.append((r["date"], version, r))
     conn.close()
-    return picks
+    for card in track_record.load("cards"):
+        for race in card["races"]:
+            row = {f"p{i}_name": "" for i in (1, 2, 3, 4)}
+            row.update({f"p{i}_name": h["name"] for i, h in enumerate(race["runners"][:4], 1)})
+            row.update(timestamp=card["saved"], missing_runners=json.dumps(race["missing"]))
+            if card["date"] >= since:
+                picks.append((card["date"], f"{card['version']} ({race['model']})", row))
+    return sorted(picks, key=lambda p: p[2]["timestamp"].replace("T", " "), reverse=True)
 
 
 def month_file(month):
@@ -88,7 +99,7 @@ def load_results(paths):
 def score(picks, races, by_horse):
     """Matches picks to races by horse name (two or more must agree) and settles them."""
     bets, skipped, seen = [], collections.Counter(), set()
-    for (date, _track, _race, version), r in picks.items():
+    for date, version, r in picks:
         names = [key(r[f"p{i}_name"]) for i in (1, 2, 3, 4) if key(r[f"p{i}_name"])]
         day = datetime.fromisoformat(date)
         near = {(day + timedelta(d)).strftime("%Y-%m-%d") for d in (-1, 0, 1, 2)}
@@ -104,7 +115,7 @@ def score(picks, races, by_horse):
         elif datetime.fromisoformat(r["timestamp"]).replace(tzinfo=timezone.utc) >= races[race_key]["off"]:
             skipped["saved after the start"] += 1
         elif (race_key, version) in seen:
-            skipped["duplicate card"] += 1
+            skipped["earlier save of the same race"] += 1
         else:
             seen.add((race_key, version))
             won, price = horses[names[0]]

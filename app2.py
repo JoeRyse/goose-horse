@@ -15,6 +15,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 import cloud_mode
+import track_record
 from handicapping_engine import (
     FALLBACK_HANDICAPPER_MODELS,
     FALLBACK_PARSER_MODELS,
@@ -46,6 +47,7 @@ from handicapping_engine import (
 # --- CONFIGURATION ---
 st.set_page_config(page_title="Exacta AI | Finding Value in Every Race", page_icon="🏇", layout="wide")
 cloud_mode.require_sign_in()
+RECORD_STORE = cloud_mode.record_store()  # where the track record is also saved, if set up
 
 # PATHS
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -80,6 +82,12 @@ DB_PATH = os.path.join(LOGS_DIR, "master_betting_history.db")
 def normalize_model_name(name, available_ids=None):
   """Cleans Gemini model strings without overriding valid models selected from the user's API key."""
   return engine_normalize_model_name(name, available_ids=available_ids)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def recorded(kind):
+  """Saved track record files. Cached because every click reruns the whole page."""
+  return track_record.load(kind, **RECORD_STORE)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -346,7 +354,8 @@ def parse_raw_race_results(raw_text):
           "show": show_p,
       })
 
-    exacta_match = re.search(r"EXACTA\s*([0-9/]+)\s*\$(\d+\.\d+)", content)
+    exacta_match = re.search(r"EXACTA\s*([0-9/]+)\s*\$([\d,]+\.\d+)", content)
+    exacta_base = re.search(r"\$(0?\.[125]0|1|2)(?:\.00)?\s*EXACTA", content)  # "$1 EXACTA", else $2
     trifecta_match = re.search(r"TRIFECTA\s*([0-9/]+)\s*\$(\d+\.\d+)", content)
     superfecta_match = re.search(
         r"SUPERFECTA\s*([0-9/A-Z]+)\s*\$(\d+\.\d+)", content
@@ -366,7 +375,8 @@ def parse_raw_race_results(raw_text):
         "finishers": top_finishers,
         "exacta": {
             "combo": exacta_match.group(1),
-            "payout": float(exacta_match.group(2)),
+            "payout": float(exacta_match.group(2).replace(",", "")),
+            "base": float(exacta_base.group(1)) if exacta_base else 2.0,
         }
         if exacta_match
         else None,
@@ -2131,6 +2141,10 @@ with tab_handicap:
           ui.session_state.report_filename = filename
           ui.session_state.data_ready = True
 
+          starts = track_record.race_starts({n: s["text"] for n, s in (race_page_slices or {}).items()})
+          saved, note = track_record.save_card(data, starts, temporary=cloud_mode.IS_CLOUD, **RECORD_STORE)
+          (ui.caption if saved else ui.warning)(note)
+
         except Exception as e:
           ui.error(f"Error: {cloud_mode.hide_keys(e)}")
 
@@ -2328,7 +2342,33 @@ with tab_handicap:
 # TAB 2: ANALYTICS DASHBOARD
 # ==========================================
 with tab_analytics:
+  st.subheader("🎯 Track record")
+  st.caption(
+      "Real results only: cards saved before the race, scored with the payouts you paste under Results."
+      " Return is profit or loss per $1 bet. Favorites are by the odds printed on the card."
+  )
+  if st.button("Score my cards", key="score_track_record"):
+    try:
+      recorded.clear()
+      rows, skipped = track_record.score_cards(
+          recorded("cards"), recorded("results")
+      )
+      if rows:
+        st.dataframe(pd.DataFrame(track_record.summarize(rows)), hide_index=True)
+        if len(rows) < track_record.MIN_RACES:
+          st.info(f"{len(rows)} races so far. Below about {track_record.MIN_RACES}, luck can explain most of any gain or loss.")
+        unknown = sum(not r["start_known"] for r in rows)
+        if unknown:
+          st.caption(f"{unknown} of these races had no start time on the card, so the app can't confirm they were saved before the start.")
+      else:
+        st.info("No race has both a saved card and pasted results yet.")
+      if skipped:
+        st.caption("Not counted: " + ", ".join(f"{n} {why}" for why, n in skipped.items()))
+    except Exception as e:
+      st.error(f"Couldn't read the track record ({type(e).__name__}).")
+  st.markdown("---")
   st.title("📈 Model Performance & Backtesting")
+  st.caption("⚠️ This section includes simulated July results. Don't rely on its win rates or ROI.")
 
   if os.path.exists(DB_PATH):
     conn = get_db_connection()
@@ -2835,12 +2875,17 @@ with tab_analytics:
 # ==========================================
 with tab_results:
   if cloud_mode.IS_CLOUD:
-    st.warning("Changes made here are lost when the cloud app restarts. Enter results on the PC.")
+    if RECORD_STORE["repo"] and RECORD_STORE["token"]:
+      st.info("Results pasted here are kept in your track record. Other changes on this page are lost when the cloud app restarts.")
+    else:
+      st.warning("Changes made here are lost when the cloud app restarts. Enter results on the PC.")
   st.title("📝 Input Official Results")
 
   if "results_save_status" in st.session_state:
     st.success(st.session_state["results_save_status"])
     del st.session_state["results_save_status"]
+  if "results_record_problem" in st.session_state:
+    st.warning(st.session_state.pop("results_record_problem"))
 
   with st.expander(
       "⚡ Quick-Paste Raw Results (TVG / Equibase / TwinSpires)", expanded=True
@@ -2881,6 +2926,12 @@ with tab_results:
       conn.close()
     except Exception:
       pending_df = pd.DataFrame(columns=["track", "date"])
+    try:
+      waiting = track_record.waiting_for_results(recorded("cards"), recorded("results"))
+      if waiting:
+        pending_df = pd.concat([pending_df, pd.DataFrame(waiting)]).drop_duplicates()
+    except Exception as e:
+      st.caption(f"Couldn't check the track record for cards waiting on results ({type(e).__name__}).")
 
     if not pending_df.empty:
       pending_tracks = sorted(pending_df["track"].unique().tolist())
@@ -2926,6 +2977,10 @@ with tab_results:
 
           if parsed_races:
             save_results_to_db(res_track, str(res_date), parsed_races)
+            saved, note = track_record.save_results(res_track, str(res_date), parsed_races, **RECORD_STORE)
+            recorded.clear()
+            if not saved:
+              st.session_state["results_record_problem"] = note
 
             st.session_state["results_save_status"] = (
                 f"✅ Saved {len(parsed_races)} races for {res_track}"
