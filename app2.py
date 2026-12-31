@@ -35,6 +35,7 @@ from handicapping_engine import (
     pick_default_parser_model,
     recommended_max_output_tokens,
     compute_engine_version,
+    describe_scratches,
     find_missing_runners,
     list_card_runners,
     merge_contenders,
@@ -1161,7 +1162,15 @@ with tab_handicap:
   scratches = st.text_area(
       "📋 Scratchings / Updates (e.g., R1: 2, 5 | R3: #4 Horse Name)",
       height=75,
+      help="You can also paste a track's whole changes page from Equibase.",
   )
+  scratches_read = describe_scratches(parse_scratches_text(scratches))
+  if scratches_read:
+    st.caption(f"✅ Scratches read: {scratches_read}")
+  elif scratches.strip():
+    st.warning("No scratches were found in this text. If there should be some, type them like R1: 2, 5.")
+  else:
+    st.caption("No scratches entered.")
 
   if "html_content" not in st.session_state:
     st.session_state.html_content = None
