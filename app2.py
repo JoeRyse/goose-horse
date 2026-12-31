@@ -14,6 +14,7 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+import cloud_mode
 from handicapping_engine import (
     FALLBACK_HANDICAPPER_MODELS,
     FALLBACK_PARSER_MODELS,
@@ -43,6 +44,7 @@ from handicapping_engine import (
 
 # --- CONFIGURATION ---
 st.set_page_config(page_title="Exacta AI | Finding Value in Every Race", page_icon="🏇", layout="wide")
+cloud_mode.require_sign_in()
 
 # PATHS
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +57,7 @@ TEMP_DIR = os.path.join(BASE_DIR, "temp")
 TRACKS_DIR = os.path.join(BASE_DIR, "tracks")
 
 API_OUTPUT_DIR = os.path.join(BASE_DIR, "api", "output")
+CLOUD_CARDS_DIR = os.path.join(TEMP_DIR, "cloud_cards")
 
 for d in [
     DATA_DIR,
@@ -920,9 +923,15 @@ try:
 except:
   pass
 
-api_key = st.sidebar.text_input(
-    "Gemini API Key", value=default_key, type="password"
-).strip()
+if cloud_mode.IS_CLOUD:
+  # Never sent to the browser; it only lives in the host's secrets.
+  api_key = default_key.strip()
+  if not api_key:
+    st.sidebar.error("Add GEMINI_API_KEY to this app's Secrets.")
+else:
+  api_key = st.sidebar.text_input(
+      "Gemini API Key", value=default_key, type="password"
+  ).strip()
 
 if api_key:
   os.environ["GOOGLE_API_KEY"] = api_key
@@ -930,8 +939,9 @@ if api_key:
   genai.configure(api_key=api_key)
 
 st.sidebar.markdown("---")
-st.sidebar.header("🚀 GitHub & Vercel Deploy")
-if st.sidebar.button("🚀 PUSH NEW CARDS TO VERCEL"):
+if not cloud_mode.IS_CLOUD:
+  st.sidebar.header("🚀 GitHub & Vercel Deploy")
+if not cloud_mode.IS_CLOUD and st.sidebar.button("🚀 PUSH NEW CARDS TO VERCEL"):
   st.sidebar.info("Bundling static cards and pushing to GitHub...")
   try:
     script_path = os.path.join(BASE_DIR, "update_and_push.ps1")
@@ -1057,21 +1067,23 @@ manual_races_input = st.sidebar.number_input(
 # --- TRACK DB LOADER ---
 track_catalog = load_track_catalog()
 
+# Phones hide the sidebar, and the first track in the list would be used unnoticed
+meeting_box = st.container() if cloud_mode.IS_CLOUD else st.sidebar
 if track_catalog:
-  st.sidebar.markdown("### 🏟️ Meeting Selection")
+  meeting_box.markdown("### 🏟️ Meeting Selection")
 
   categories = sorted(list(track_catalog.keys()))
-  selected_category = st.sidebar.selectbox(
+  selected_category = meeting_box.selectbox(
       "Category", categories, key="app_cat_select"
   )
 
   regions_in_cat = sorted(list(track_catalog[selected_category].keys()))
-  selected_region = st.sidebar.selectbox(
+  selected_region = meeting_box.selectbox(
       "Region", regions_in_cat, key="app_reg_select"
   )
 
   tracks_in_region = track_catalog[selected_category][selected_region]
-  selected_track = st.sidebar.selectbox(
+  selected_track = meeting_box.selectbox(
       "Track", tracks_in_region, key="app_track_select"
   )
 
@@ -1159,16 +1171,18 @@ with tab_handicap:
   if "json_data" not in st.session_state:
     st.session_state.json_data = None
 
-  if st.button("Analyze Race Card (Preview Only)", type="primary"):
-    if not uploaded_file or not api_key:
-      st.error("Please provide an API Key and a PDF file.")
-    else:
-      with st.spinner(
+  card_date = cloud_mode.today()
+  pdf_name = f"card_{time.time_ns()}.pdf" if cloud_mode.IS_CLOUD else "current_card.pdf"
+
+  # `ui` is `st` on the PC. In the cloud it is a background job, so nothing in
+  # here may call `st` directly.
+  def analyze_card(ui):
+      with ui.spinner(
           f"⚡ Parsing PDF with {parser_model} ➔ 🧠 Handicapping with"
           f" {target_model} (Temp: {creativity_temp})..."
       ):
         try:
-          temp_pdf_path = os.path.join(TEMP_DIR, "current_card.pdf")
+          temp_pdf_path = os.path.join(TEMP_DIR, pdf_name)
           with open(temp_pdf_path, "wb") as f:
             f.write(uploaded_file.getbuffer())
 
@@ -1324,12 +1338,12 @@ with tab_handicap:
                     """
 
           # --- 2. FAST LOCAL PDF RACE SCANNER & SMART PAGE SLICER ---
-          st.info("🔍 Scanning PDF program to detect total races...")
+          ui.info("🔍 Scanning PDF program to detect total races...")
 
           # Check Manual UI Override
           if manual_races_input and manual_races_input > 0:
             total_races = int(manual_races_input)
-            st.info(f"⚙️ Manual override set: **{total_races} Races**")
+            ui.info(f"⚙️ Manual override set: **{total_races} Races**")
           else:
             total_races = None
 
@@ -1390,12 +1404,12 @@ with tab_handicap:
             if not total_races or total_races < 1 or total_races > 20:
               total_races = 8
 
-            st.success(f"📋 Detected **{total_races} Races** on today's card.")
+            ui.success(f"📋 Detected **{total_races} Races** on today's card.")
 
           # Smart per-race PDF page slicer (eliminates cross-race hallucination & slashes token usage)
           race_page_slices = slice_pdf_pages_by_race(temp_pdf_path, total_races)
           if race_page_slices:
-            st.caption(f"✂️ Smart PDF Slicer isolated **{len(race_page_slices)}/{total_races}** races cleanly (zero cross-race bleed).")
+            ui.caption(f"✂️ Smart PDF Slicer isolated **{len(race_page_slices)}/{total_races}** races cleanly (zero cross-race bleed).")
           else:
             # Scanned / non-sliceable PDF: pre-upload once before launching workers
             get_remote_file()
@@ -1621,12 +1635,12 @@ with tab_handicap:
               wanted = [h for h in extra if not names_missing_from_text([h.get("horse_name", "")], " ".join(missing))]
               race["contenders"] = merge_contenders(race.get("contenders", []), wanted)
             except Exception as err:
-              st.caption(f"Race {race_num}: follow-up for missing runners failed ({err})")
+              ui.caption(f"Race {race_num}: follow-up for missing runners failed ({err})")
             return race
 
           # Stage 1: Launch controlled 2-worker PDF parsing (avoids 429 burst throttling)
           raw_extracted_data = []
-          progress_bar = st.progress(
+          progress_bar = ui.progress(
               0,
               text=f"⚡ Stage 1: {active_parser_name} parsing {total_races} races from PDF...",
           )
@@ -1771,7 +1785,7 @@ with tab_handicap:
             if normalized_race and len(normalized_race.get("contenders", [])) >= 1:
               raw_extracted_data.append(normalized_race)
             else:
-              st.error(f"⚠️ Error analyzing Race {race_num}: {last_err}")
+              ui.error(f"⚠️ Error analyzing Race {race_num}: {last_err}")
 
           executor.shutdown(wait=False)
           progress_bar.empty()
@@ -1800,7 +1814,8 @@ with tab_handicap:
                   "track": (
                       selected_track if selected_track != "Unknown" else "Track"
                   ),
-                  "date": datetime.today().strftime("%Y-%m-%d"),
+                  "date": card_date.strftime("%Y-%m-%d"),
+                  "jurisdiction": selected_region,
                   "track_condition": resolved_track_cond,
                   "live_bias": live_card_bias,
                   "ai_model": active_model_name,
@@ -1844,7 +1859,7 @@ with tab_handicap:
                 race.get("contenders", []), r_num_val, parsed_scratches
             )
             if purged_scratches:
-              st.caption(f"🚫 Race {r_num_val}: Deterministically excluded scratched runner(s): {', '.join(purged_scratches)}")
+              ui.caption(f"🚫 Race {r_num_val}: Deterministically excluded scratched runner(s): {', '.join(purged_scratches)}")
 
             # Deterministic Post-Scratch Pace Map
             pace_map = analyze_race_pace_map(
@@ -1959,7 +1974,7 @@ with tab_handicap:
               race_has_solo_lock = race_has_best_bet = False
               new_race["confidence_level"] = "Low"
               value_summary = {"best_overlay": None, "false_favorite": None, "has_ml_odds": False}
-              st.warning(
+              ui.warning(
                   f"⚠️ Race {r_num_val}: not rated: {', '.join(missing_runners)}. No bets are suggested for this race. If these horses are scratched, add them to the scratches box and run again."
               )
 
@@ -2064,14 +2079,14 @@ with tab_handicap:
                 )
 
           data["daily_doubles"] = daily_doubles
-          st.session_state.json_data = data
+          ui.session_state.json_data = data
 
           anchor_tickets = generate_multi_race_anchors([
               r for r in data["races"] if not (r.get("raw_features_dump") or {}).get("missing_runners")
           ])
           data["daily_doubles"] = anchor_tickets + daily_doubles
 
-          st.session_state.json_data = data
+          ui.session_state.json_data = data
 
           html_full = generate_meeting_html(
               data, selected_region, is_preview_mode=False
@@ -2090,13 +2105,42 @@ with tab_handicap:
           safe_track = str(data["meta"]["track"]).replace(" ", "_")
           filename = f"{safe_track}_{safe_date}.html"
 
-          st.session_state.html_content = html_full
-          st.session_state.preview_html = html_preview
-          st.session_state.report_filename = filename
-          st.session_state.data_ready = True
+          ui.session_state.html_content = html_full
+          ui.session_state.preview_html = html_preview
+          ui.session_state.report_filename = filename
+          ui.session_state.data_ready = True
 
         except Exception as e:
-          st.error(f"Error: {e}")
+          ui.error(f"Error: {e}")
+
+  if st.button(
+      f"Analyze {selected_track} card" if cloud_mode.IS_CLOUD else "Analyze Race Card (Preview Only)",
+      key="analyze_card_btn",
+      type="primary",
+      disabled=cloud_mode.IS_CLOUD and cloud_mode.job_running(),
+  ):
+    if not uploaded_file or not api_key:
+      st.error("Please provide an API Key and a PDF file.")
+    elif cloud_mode.IS_CLOUD:
+      st.session_state.data_ready = False
+      cloud_mode.start_job(analyze_card, selected_track, CLOUD_CARDS_DIR)
+      st.rerun()
+    else:
+      analyze_card(st)
+
+  cloud_mode.show_job()
+
+  opened_card = cloud_mode.pick_finished_card(CLOUD_CARDS_DIR)
+  if opened_card:
+    st.session_state.json_data = opened_card
+    st.session_state.html_content = generate_meeting_html(opened_card, selected_region)
+    st.session_state.preview_html = generate_meeting_html(
+        opened_card, selected_region, is_preview_mode=True
+    )
+    st.session_state.report_filename = (
+        f"{opened_card['meta']['track'].replace(' ', '_')}_{opened_card['meta']['date']}.html"
+    )
+    st.session_state.data_ready = True
 
   if st.session_state.data_ready:
     st.markdown("---")
@@ -2104,8 +2148,18 @@ with tab_handicap:
 
     col1, col2, col3 = st.columns([1, 1, 3])
     with col1:
-      update_idx = st.checkbox("Auto-Update Index.html", value=True)
-      if st.button("💾 Save & Publish", type="primary"):
+      if cloud_mode.IS_CLOUD:
+        st.download_button(
+            "💾 Download card for PC",
+            json.dumps(st.session_state.json_data, indent=4),
+            st.session_state.report_filename.replace(".html", ".json"),
+            "application/json",
+            type="primary",
+            help="On the PC: Open a finished card, choose this file, then Save & Publish.",
+        )
+      else:
+        update_idx = st.checkbox("Auto-Update Index.html", value=True)
+      if not cloud_mode.IS_CLOUD and st.button("💾 Save & Publish", type="primary"):
         filepath = os.path.join(MEETINGS_DIR, st.session_state.report_filename)
         with open(filepath, "w", encoding="utf-8") as f:
           f.write(st.session_state.html_content)
@@ -2227,7 +2281,7 @@ with tab_handicap:
           st.warning(f"Saved locally. Manual push notice: {e}")
 
     with col2:
-      if st.button("🚀 PUSH TO VERCEL NOW"):
+      if not cloud_mode.IS_CLOUD and st.button("🚀 PUSH TO VERCEL NOW"):
         st.info("Syncing new cards to GitHub & Vercel...")
         try:
           script_path = os.path.join(BASE_DIR, "update_and_push.ps1")
@@ -2759,6 +2813,8 @@ with tab_analytics:
 # TAB 3: INPUT RESULTS (THE DATA EDITOR)
 # ==========================================
 with tab_results:
+  if cloud_mode.IS_CLOUD:
+    st.warning("Changes made here are lost when the cloud app restarts. Enter results on the PC.")
   st.title("📝 Input Official Results")
 
   if "results_save_status" in st.session_state:

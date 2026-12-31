@@ -1,0 +1,29 @@
+# Running app2.py without the PC
+
+The same `app2.py` runs on Streamlit Community Cloud (free) and opens in a phone browser. `cloud_mode.py` holds everything that differs from the PC.
+
+## Set up once
+
+1. **New Gemini key.** Create it at [Google AI Studio](https://aistudio.google.com/api-keys), in a project with a monthly spend cap (Spend page > Monthly spend cap). Don't reuse a key that has been in this repository. Never put the new one in the repository.
+2. **Deploy.** At [share.streamlit.io](https://share.streamlit.io), sign in with GitHub and choose **Create app**. Repository `JoeRyse/goose-horse`, branch `main`, file `app2.py`. Before you press Deploy, open **Advanced settings**, choose Python 3.12, and paste this into **Secrets** with your own values:
+
+   ```toml
+   GEMINI_API_KEY = "your new key"
+   APP_PASSWORD = "a long password you use nowhere else"
+   ```
+
+   The app stays locked until the password is set and is at least 12 characters.
+3. **Make it private.** In the app, **Share** > turn off **Make this app public**. You then sign in with your own email before you even reach the password. Apps from a public repository start public.
+4. **On the PC**, run `git pull` once in the project folder, so that the PC has these changes too.
+
+## Using it
+
+- Choose the category, region and track at the top, upload the PDF, and press **Analyze**. You can lock the phone. The analysis carries on, and the card is there when you come back.
+- **Download card for PC** saves the picks as a `.json` file. On the PC, use **Open a finished card**, choose that file, then **Save & Publish**. That puts the card in the web app and the betting history.
+
+## Limits
+
+- The cloud app doesn't publish or keep anything for good. Download any card you want to keep. Finished cards disappear when the app restarts, which includes every push to GitHub.
+- A push to GitHub during an analysis can interrupt it.
+- Performance Analytics shows the history as of the PC's last push. Enter results on the PC.
+- After 12 hours without a visit the app sleeps. Opening it wakes it up, which takes a minute or so.
