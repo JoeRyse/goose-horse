@@ -76,6 +76,40 @@ def require_sign_in():
   st.stop()
 
 
+# --- GEMINI KEY ---
+def clean_key(raw):
+  """Removes what copying on a phone can add: spaces, line breaks, quotes, invisible characters."""
+  return re.sub(r"[^\x21-\x7e]|[\"'`]", "", raw)
+
+
+def key_problem(key, google_error):
+  """Explains a key Google refused, or returns None. Never repeats any of the key."""
+  error = str(google_error or "")
+  if "leaked" in error.lower():
+    return "Google has blocked this Gemini key because it was exposed. Create a new one."
+  if "API key not valid" not in error:
+    return None
+  if key.startswith("AQ."):
+    if len(key) < 50:
+      return (
+          f"The Gemini key in Secrets looks cut off: it has {len(key)} characters, and these"
+          " keys usually have 53. Copy it again with the copy button in Google AI Studio."
+      )
+    return (
+        "Google refused this Gemini key although it looks complete. Copy it again. If that"
+        " doesn't help, create a key in a new project in Google AI Studio."
+    )
+  if key.startswith("AIza"):
+    return (
+        "The Gemini key in Secrets is an older type (it starts with AIza) and Google refused it."
+        " Create a new key in Google AI Studio. New ones start with AQ."
+    )
+  return (
+      "GEMINI_API_KEY in Secrets isn't a Gemini key. It should start with AQ. Check that it"
+      " isn't the example text, or the key's name instead of the key."
+  )
+
+
 def today():
   """Today's date where the user is. The host's own clock is UTC."""
   if IS_CLOUD:

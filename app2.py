@@ -925,7 +925,7 @@ except:
 
 if cloud_mode.IS_CLOUD:
   # Never sent to the browser; it only lives in the host's secrets.
-  api_key = default_key.strip()
+  api_key = cloud_mode.clean_key(default_key)
   if not api_key:
     st.sidebar.error("Add GEMINI_API_KEY to this app's Secrets.")
 else:
@@ -1066,6 +1066,10 @@ manual_races_input = st.sidebar.number_input(
 
 # --- TRACK DB LOADER ---
 track_catalog = load_track_catalog()
+
+key_problem = cloud_mode.key_problem(api_key, models_fetch_error) if cloud_mode.IS_CLOUD else None
+if key_problem:
+  st.error(f"🔑 {key_problem}")
 
 # Phones hide the sidebar, and the first track in the list would be used unnoticed
 meeting_box = st.container() if cloud_mode.IS_CLOUD else st.sidebar
@@ -2117,7 +2121,7 @@ with tab_handicap:
       f"Analyze {selected_track} card" if cloud_mode.IS_CLOUD else "Analyze Race Card (Preview Only)",
       key="analyze_card_btn",
       type="primary",
-      disabled=cloud_mode.IS_CLOUD and cloud_mode.job_running(),
+      disabled=bool(key_problem) or (cloud_mode.IS_CLOUD and cloud_mode.job_running()),
   ):
     if not uploaded_file or not api_key:
       st.error("Please provide an API Key and a PDF file.")

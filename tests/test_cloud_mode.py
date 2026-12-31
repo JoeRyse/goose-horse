@@ -62,6 +62,17 @@ class CloudModeTest(unittest.TestCase):
     wait_until_finished()
     self.assertFalse(cloud_mode.job_running())
 
+  def test_key_cleaning_and_diagnosis(self):
+    self.assertEqual(cloud_mode.clean_key(' \u201cAQ.ab\u200b\ncd" '), "AQ.abcd")
+    refused = "400 API key not valid. Please pass a valid API key."
+    for key, expected in [("AQ." + "x" * 20, "cut off"), ("AQ." + "x" * 50, "looks complete"),
+                          ("AIza" + "x" * 35, "older type"), ("yournewkey", "isn't a Gemini key")]:
+      message = cloud_mode.key_problem(key, refused)
+      self.assertIn(expected, message)
+      self.assertNotIn(key, message)
+    self.assertIsNone(cloud_mode.key_problem("AQ." + "x" * 50, None))
+    self.assertIsNone(cloud_mode.key_problem("AQ." + "x" * 50, "503 timeout"))
+
   def test_card_check(self):
     self.assertEqual(cloud_mode.check_card(json.dumps(CARD)), CARD)
     bad_track = {**CARD, "meta": {"track": "../../evil", "date": "2026-12-30"}}
