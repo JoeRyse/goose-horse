@@ -22,7 +22,11 @@ Write-Host "`n[3/3] Pushing updates to GitHub (JoeRyse/goose-horse)..." -Foregro
 Set-Location $workspace
 git add .
 git commit -m "update: Add new race cards ($(Get-Date -Format 'yyyy-MM-dd HH:mm'))"
+# Pick up anything merged on GitHub first, otherwise the push is rejected
+git pull --no-rebase --no-edit origin main
+if ($LASTEXITCODE -ne 0) { throw "Could not merge the latest changes from GitHub. Nothing was pushed." }
 git push origin main
+if ($LASTEXITCODE -ne 0) { throw "GitHub rejected the push." }
 
 Write-Host "`n✅ SUCCESS! New track cards pushed to GitHub." -ForegroundColor Green
 Write-Host "🚀 Vercel will automatically update your live web app in ~30 seconds!" -ForegroundColor Green

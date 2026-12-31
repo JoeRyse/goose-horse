@@ -15,7 +15,7 @@ To trigger the exact wager tiers in `app2.py`:
 * **🔥 SOLO LOCK (Gap ≥ +5.0):** When one runner holds a commanding class, pace-map, barrier, and track-profile advantage, assign an `ai_holistic_score` of **91 to 98** with a **+5.0 point or greater gap** over the 2nd choice.
 * **🔥 BEST BET (Gap +3.0 to +4.9):** Clear top selection facing moderate threats — create a **+3.0 to +4.9 point gap** over the 2nd choice.
 * **COMPETITIVE / TIGHT FIELDS (Gap < +3.0):** Wide-open handicap — keep top contenders within **81–88** (`< 3.0` point spread).
-* **MANDATORY FULL CONTENDER COVERAGE:** Always extract and rank **at least 5 to 6 contenders** (or every active runner if the post-scratch field has fewer than 6 horses). Never return an empty `"contenders"` array.
+* **MANDATORY FULL CONTENDER COVERAGE:** Always extract and rank **every active runner**, however large the field. Never return an empty `"contenders"` array.
 
 ---
 

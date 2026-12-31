@@ -7,6 +7,7 @@ so live ratings and backtest weights are 100% mathematically aligned.
 """
 
 from fractions import Fraction
+import hashlib
 import json
 import math
 import os
@@ -215,6 +216,9 @@ def recommended_max_output_tokens(model_id, models_by_id):
     """
     meta = models_by_id.get(model_id, {})
     limit = int(meta.get("output_token_limit", 0) or 0)
+    # Thinking tokens count toward this ceiling, and a full field needs a long reply
+    if limit >= 32768:
+        return 32768
     if limit >= 16384:
         return 16384
     if limit >= 4096:
@@ -466,7 +470,7 @@ def filter_scratched_contenders(contenders, race_num, parsed_scratches):
         hname_base = re.sub(r"\s*\([a-z]{2,4}\)\s*$", "", hname).strip()
 
         is_scr = False
-        if pnum and pnum in scr_nums:
+        if pnum and (pnum in scr_nums or _number_key(pnum) in {_number_key(n) for n in scr_nums}):
             is_scr = True
         elif hname_base and any(sn == hname_base or sn == hname for sn in scr_names):
             is_scr = True
@@ -1205,88 +1209,250 @@ def generate_multi_race_anchors_v2(all_races):
 # 8. SMART PDF RACE PAGE SLICER (PyMuPDF)
 # ==========================================
 
+
+# A race's text is only used when all of it fits; it is never cut short.
+MAX_RACE_TEXT_CHARS = 120000
+
+_CONTINUED_PATTERNS = [
+    re.compile(r"\bRace\s*#?\s*(\d{1,2})\s+continued\b", re.IGNORECASE),
+    re.compile(r"\bcontinued from previous page\b[^\n]*?\bRace:\s*(\d{1,2})\b", re.IGNORECASE),
+]
+
+
+def _compact_page_text(text):
+    """Collapses layout padding, which is about half of a sorted PDF page's characters."""
+    text = re.sub(r"[ \t]{3,}", "  ", text or "")
+    return re.sub(r"\n\s*\n+", "\n", text).strip()
+
+
+def _race_pages_from_labels(page_texts):
+    """
+    Maps races to pages for programs that label continuation pages ("Race 4 continued",
+    "Continued from previous page ... Race: 4") but not always the page a race starts on.
+    Returns {} when the program has no such labels.
+    """
+    labels = []
+    has_continued = False
+    for text in page_texts:
+        found = None
+        for pat in _CONTINUED_PATTERNS:
+            m = pat.search(text[:1400])
+            if m:
+                found = (int(m.group(1)), True)
+                has_continued = True
+                break
+        if not found and re.search(r"\bRace Number\b", text[:600], re.IGNORECASE):
+            # The number is printed on its own line a few lines below the "Race Number" heading
+            m = re.search(r"^\s*(\d{1,2})\s*$", text[:2500], re.MULTILINE)
+            if m:
+                found = (int(m.group(1)), False)
+        labels.append(found)
+    if not has_continued:
+        return {}
+
+    pages = {}
+    pending = []  # unlabelled pages since the last labelled one
+    prev_race = 0
+    for idx, label in enumerate(labels):
+        if label is None:
+            pending.append(idx)
+            continue
+        race, is_continuation = label
+        if race < prev_race:
+            return {}
+        if race > prev_race:
+            new_races = list(range(prev_race + 1, race + 1))
+            if not is_continuation:
+                new_races.pop()  # this page is itself the start of `race`
+            if len(pending) == len(new_races):
+                for r, p in zip(new_races, pending):
+                    pages.setdefault(r, []).append(p)
+            elif is_continuation and pending:
+                # Cover or info pages came first, so only the page just before is certain
+                pages.setdefault(race, []).append(pending[-1])
+        elif pending:
+            pages.setdefault(race, []).extend(pending)
+        pages.setdefault(race, []).append(idx)
+        prev_race = race
+        pending = []
+    return pages
+
+
+def _race_pages_from_headers(page_texts, total_races):
+    """Maps races to pages using "Race 4" style headings at the top of each race's first page."""
+    header_patterns = [
+        re.compile(r"(?:^|\n)\s*(?:RACE|Race)\s*#?\s*(\d{1,2})\b"),
+        re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\s+Race\b", re.IGNORECASE),
+        re.compile(r"(?:^|\n)\s*R(\d{1,2})\b\s*[-:\s]"),
+    ]
+    starts = {}  # race -> (page, True when another race's runners sit above the heading)
+    for p_idx, text in enumerate(page_texts):
+        top_chunk = text[:1400]
+        for pat in header_patterns:
+            hits = [m for m in pat.finditer(top_chunk) if 1 <= int(m.group(1)) <= total_races]
+            for m in hits:
+                r_id = int(m.group(1))
+                prev_max = max((v[0] for v in starts.values()), default=-1)
+                if r_id not in starts and (r_id == 1 or p_idx >= prev_max):
+                    above = len(re.sub(r"\s", "", top_chunk[: m.start()]))
+                    starts[r_id] = (p_idx, above > 200)
+            if hits:
+                break
+
+    ordered = sorted(starts.items(), key=lambda kv: (kv[1][0], kv[0]))
+    pages = {}
+    for idx, (r_num, (start_p, _)) in enumerate(ordered):
+        if idx + 1 < len(ordered):
+            next_p, next_shares_page = ordered[idx + 1][1]
+            end_p = next_p if (next_p == start_p or next_shares_page) else next_p - 1
+        else:
+            end_p = len(page_texts) - 1
+        pages[r_num] = list(range(start_p, end_p + 1))
+    return pages
+
+
+def map_race_text(page_texts, total_races):
+    """
+    Returns {race_num: {"pages": [idx...], "text": str}} holding each race's COMPLETE text.
+    A race that can't be located, or is too long to send whole, is left out so the
+    caller falls back to the full PDF for it.
+    """
+    pages_by_race = _race_pages_from_labels(page_texts) or _race_pages_from_headers(page_texts, total_races)
+    pages_by_race = {r: p for r, p in pages_by_race.items() if 1 <= r <= total_races}
+
+    # Require at least 60% of races cleanly located to trust slicing
+    if len(pages_by_race) < max(1, int(total_races * 0.6)):
+        return {}
+
+    slices = {}
+    for r_num, pages in sorted(pages_by_race.items()):
+        text = "\n\n--- PAGE BREAK ---\n\n".join(_compact_page_text(page_texts[p]) for p in pages)
+        if len(text) <= MAX_RACE_TEXT_CHARS:
+            slices[r_num] = {"pages": pages, "text": text}
+    return slices
+
+
 def slice_pdf_pages_by_race(pdf_path, total_races):
     """
-    Maps each race number (1..total_races) to its exact PDF page indices and
-    extracted text using PyMuPDF (fitz). Eliminates cross-race hallucination and
-    dramatically lowers token usage on text-based racing programs.
+    Maps each race number (1..total_races) to its exact PDF page indices and complete
+    extracted text using PyMuPDF (fitz).
 
     Returns dict: {race_num: {"pages": [idx...], "text": str}} or {} if PDF is
     image-scanned / non-sliceable (caller seamlessly falls back to full remote_file).
     """
     try:
         import fitz
-    except Exception:
-        return {}
 
-    try:
         doc = fitz.open(pdf_path)
-        num_pages = len(doc)
-        if num_pages == 0:
-            return {}
-
         page_texts = []
-        for i in range(num_pages):
+        for page in doc:
             try:
-                page_texts.append(doc[i].get_text("text", sort=True) or "")
+                page_texts.append(page.get_text("text", sort=True) or "")
             except Exception:
-                page_texts.append(doc[i].get_text("text") or "")
-        total_chars = sum(len(t.strip()) for t in page_texts)
-        # If scanned image PDF (< 120 chars/page average), fall back to vision PDF API
-        if total_chars < max(400, num_pages * 120):
-            doc.close()
-            return {}
-
-        # Find the FIRST start page of each race header in sequential order
-        race_start_page = {}
-        header_patterns = [
-            re.compile(r"(?:^|\n)\s*(?:RACE|Race)\s*#?\s*(\d{1,2})\b"),
-            re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\s+Race\b", re.IGNORECASE),
-            re.compile(r"(?:^|\n)\s*R(\d{1,2})\b\s*[-:\s]"),
-        ]
-
-        for p_idx, text in enumerate(page_texts):
-            # Look at top 1400 chars of page first (where race headers live)
-            top_chunk = text[:1400]
-            found_on_page = []
-            for pat in header_patterns:
-                for m in pat.finditer(top_chunk):
-                    r_id = int(m.group(1))
-                    if 1 <= r_id <= total_races:
-                        found_on_page.append(r_id)
-                if found_on_page:
-                    break
-            for r_id in found_on_page:
-                if r_id not in race_start_page:
-                    # Enforce monotonic order (avoid cover index mentioning "Race 1-10" on page 0)
-                    prev_max = max(race_start_page.values(), default=-1)
-                    if r_id == 1 or p_idx >= prev_max:
-                        race_start_page[r_id] = p_idx
-
-        # Require at least 60% of races cleanly located to trust slicing
-        if len(race_start_page) < max(1, int(total_races * 0.6)):
-            doc.close()
-            return {}
-
-        sorted_starts = sorted(race_start_page.items(), key=lambda kv: kv[1])
-        slices = {}
-        for idx, (r_num, start_p) in enumerate(sorted_starts):
-            if idx + 1 < len(sorted_starts):
-                next_start = sorted_starts[idx + 1][1]
-                # Include next_start if two short races share a page, else stop before it
-                end_p = next_start if next_start == start_p else next_start - 1
-            else:
-                end_p = num_pages - 1
-
-            # Safety cap: at most 8 pages per single race
-            pages = list(range(start_p, min(end_p + 1, start_p + 8)))
-            combined_text = "\n\n--- PAGE BREAK ---\n\n".join(page_texts[p] for p in pages)
-            slices[r_num] = {
-                "pages": pages,
-                "text": combined_text[:28000],  # Generous token-safe cap per race
-            }
-
+                page_texts.append(page.get_text("text") or "")
         doc.close()
-        return slices
+        # If scanned image PDF (< 120 chars/page average), fall back to vision PDF API
+        if sum(len(t.strip()) for t in page_texts) < max(400, len(page_texts) * 120):
+            return {}
+        return map_race_text(page_texts, total_races)
     except Exception:
         return {}
+
+
+# ==========================================
+# 9. FIELD CHECK (catches runners dropped between the card and the ratings)
+# ==========================================
+
+# "Le Smoke (NZ) (128)  35 To 1  Sire: ..." with the number a line or two below (Australian program)
+_CARD_AU_RE = re.compile(
+    r"^[ \t]*(\S[^\n]*?) \(\d{2,3}\)[^\n]*?(?<!Dam )\bSire:[^\n]*\n(?:[^\n]*\n){0,3}?[ \t]*(\d{1,2}[A-Za-z]?)\.(?=\s)",
+    re.MULTILINE,
+)
+# " 1  LUIS SAEZ ..." and then "CLAY SOLDIER <  121  [...]  Lifetime: ..." (US program)
+_CARD_US_RE = re.compile(
+    r"^[ \t]*(\d{1,2}[A-Z]?)[ \t]+[^\n]*\n[ \t]*([A-Z][A-Z'’.,\- ]*[A-Z.](?: \([A-Z]{2,3}\))?)[^\n]*?\d{3}[^\n]*?\bLifetime:",
+    re.MULTILINE,
+)
+_RUNNERS_LINE_RE = re.compile(r"^\W*RUNNERS\W*:\s*(.+)$", re.MULTILINE | re.IGNORECASE)
+
+
+def runner_key(name):
+    """Name key that ignores case, punctuation and country suffixes such as (NZ)."""
+    base = re.sub(r"\([^)]*\)", "", str(name or "").lower())
+    return re.sub(r"[^a-z0-9]", "", base)
+
+
+def _number_key(num):
+    """Program number without the 'e' that marks an Australian emergency (17e -> 17)."""
+    return re.sub(r"(?<=\d)E$", "", str(num or "").strip().lstrip("#").upper())
+
+
+def list_card_runners(card_text, parsed_sheet=""):
+    """
+    Lists every runner on the race card as {"number", "name"}. Reads them straight from the
+    card text when its layout is known, else from the 'RUNNERS:' line the parser is asked for.
+    """
+    found = [(m.group(2), m.group(1)) for m in _CARD_AU_RE.finditer(card_text or "")]
+    if not found:
+        found = [(m.group(1), m.group(2)) for m in _CARD_US_RE.finditer(card_text or "")]
+    if not found:
+        m = _RUNNERS_LINE_RE.search(parsed_sheet or "")
+        for part in m.group(1).split(";") if m else []:
+            pm = re.match(r"^\W*(\d{1,2}[A-Za-z]?)\s*[|.:\-)]\s*(.+?)[\s*.]*$", part)
+            if pm:
+                found.append((pm.group(1), pm.group(2)))
+    seen, out = set(), []
+    for number, name in found:
+        k = runner_key(name)
+        if k and k not in seen:
+            seen.add(k)
+            out.append({"number": number, "name": name.strip()})
+    return out
+
+
+def names_missing_from_text(names, text):
+    """Names that do not appear anywhere in `text`."""
+    hay = re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+    return [n for n in names if runner_key(n) not in hay]
+
+
+def find_missing_runners(runners, contenders, race_num, parsed_scratches):
+    """
+    Names of card runners that were neither rated nor scratched. Emergencies (17e) are
+    skipped, because most never get a start.
+    """
+    rated = {runner_key(h.get("horse_name", h.get("name", ""))) for h in contenders or []}
+    as_contenders = [
+        {"program_number": r["number"], "horse_name": r["name"]}
+        for r in runners
+        if not re.search(r"\de$", r["number"])
+    ]
+    active, _ = filter_scratched_contenders(as_contenders, race_num, parsed_scratches)
+    return [h["horse_name"] for h in active if runner_key(h["horse_name"]) not in rated]
+
+
+def merge_contenders(existing, extra):
+    """Adds contenders from a follow-up reply without duplicating anyone already rated."""
+    have = {runner_key(h.get("horse_name", "")) for h in existing}
+    merged = list(existing)
+    for h in extra or []:
+        k = runner_key(h.get("horse_name", ""))
+        if k and k not in have:
+            have.add(k)
+            merged.append(h)
+    return merged
+
+
+def compute_engine_version(base_dir):
+    """Short fingerprint of the logic behind a pick, so results can be compared by version."""
+    digest = hashlib.sha256()
+    paths = [os.path.join(base_dir, f) for f in ("app2.py", "handicapping_engine.py")]
+    logic_dir = os.path.join(base_dir, "logic")
+    if os.path.isdir(logic_dir):
+        paths += [os.path.join(logic_dir, f) for f in sorted(os.listdir(logic_dir)) if f.endswith(".md")]
+    paths.append(os.path.join(base_dir, "data", "optimized_weights.json"))
+    for path in paths:
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                digest.update(f.read().replace(b"\r\n", b"\n"))
+    return digest.hexdigest()[:10]
