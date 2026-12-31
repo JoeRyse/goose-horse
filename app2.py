@@ -33,6 +33,11 @@ from handicapping_engine import (
     pick_default_handicapper_model,
     pick_default_parser_model,
     recommended_max_output_tokens,
+    compute_engine_version,
+    find_missing_runners,
+    list_card_runners,
+    merge_contenders,
+    names_missing_from_text,
     slice_pdf_pages_by_race,
 )
 
@@ -127,7 +132,8 @@ def init_db():
       ("p3_rating", "REAL"), ("p4_rating", "REAL"),
       ("rating_gap", "REAL DEFAULT 0.0"),
       ("has_best_bet", "INTEGER DEFAULT 0"),
-      ("has_solo_lock", "INTEGER DEFAULT 0")
+      ("has_solo_lock", "INTEGER DEFAULT 0"),
+      ("engine_version", "TEXT"), ("missing_runners", "TEXT")
   ]
   for col_name, col_type in req_cols:
     if col_name not in pred_cols:
@@ -1401,7 +1407,9 @@ with tab_handicap:
           active_model_name = normalize_model_name(target_model, all_model_ids)
           parser_fallback_chain = build_fallback_model_chain(active_parser_name, active_parser_name, all_model_ids)
           handicap_fallback_chain = build_fallback_model_chain(active_model_name, active_parser_name, all_model_ids)
-          parser_max_tokens = min(8192, recommended_max_output_tokens(active_parser_name, models_by_id))
+          parser_max_tokens = recommended_max_output_tokens(active_parser_name, models_by_id)
+
+          field_scratches = parse_scratches_text(scratches)
 
           def unwrap_and_normalize_race(raw_obj, expected_r_num):
             """Unwraps nested JSON structures and normalizes v8 6-pillar & legacy contender keys."""
@@ -1512,6 +1520,8 @@ with tab_handicap:
             2. Every active (non-scratched) runner in the field: Program #, Post/Barrier, Horse Name, Morning Line Odds (verbatim), Jockey/Driver, Trainer, Weight/Claim/Medications/Gear changes.
             3. Running Style (E, P, S, C), early pace call positions, fractional/sectional splits, last 3-5 Speed Figures & Class Ratings (note any huge career-top spike for bounce risk!), class transitions, recent finishes, track/distance/wet/direction record, workouts/trials, and trouble-trip comment lines.
             List EVERY active runner in Race {r_num} so no horse is omitted.
+            Begin your reply with one line naming every active runner, in exactly this format:
+            RUNNERS: 1|Horse Name; 2|Horse Name; 3|Horse Name
             """
             # Try sliced text first (zero cross-race bleed, 5-10x faster); fallback to full remote_file if empty/scanned
             payloads = []
@@ -1556,7 +1566,7 @@ with tab_handicap:
             {json.dumps([candidate_race])}
 
             [PARSED RACE {race_num} SHEET]
-            {parsed_sheet[:14000]}
+            {parsed_sheet}
             """
             try:
               audit_tokens = recommended_max_output_tokens(model_name, models_by_id)
@@ -1573,11 +1583,46 @@ with tab_handicap:
               if a_resp and a_resp.text:
                 a_obj = json.loads(repair_json(clean_json_string(a_resp.text)))
                 audited = unwrap_and_normalize_race(a_obj, race_num)
-                if len(audited.get("contenders", [])) >= 2:
+                audited_list = audited.get("contenders", [])
+                # The audit may re-score runners but must not drop any
+                if len(audited_list) >= 2 and len(audited_list) >= len(candidate_race.get("contenders", [])):
                   return audited
             except Exception:
               pass
             return candidate_race
+
+          def request_missing_runners(race_num, race, missing, sheet, model_name):
+            """Asks once more for runners on the card that the first reply left out."""
+            follow_up = f"""
+            Race {race_num} at {selected_track}: your ratings left out these active runners: {"; ".join(missing)}.
+            Score ONLY those runners, on the same scale as the runners already rated below.
+            Return ONLY a JSON array with one race object in the same schema, whose 'contenders' holds just the missing runners.
+            If the official scratches list one of them as scratched, leave that runner out.
+
+            [ALREADY RATED]
+            {json.dumps([race])}
+
+            [RACE {race_num} PAST PERFORMANCES]
+            {sheet}
+            """
+            try:
+              f_model = genai.GenerativeModel(
+                  model_name,
+                  system_instruction=system_instruction,
+                  generation_config={
+                      "response_mime_type": "application/json",
+                      "temperature": creativity_temp,
+                      "max_output_tokens": recommended_max_output_tokens(model_name, models_by_id),
+                  },
+              )
+              f_resp = f_model.generate_content(follow_up)
+              f_obj = json.loads(repair_json(clean_json_string(f_resp.text)))
+              extra = unwrap_and_normalize_race(f_obj, race_num).get("contenders", [])
+              wanted = [h for h in extra if not names_missing_from_text([h.get("horse_name", "")], " ".join(missing))]
+              race["contenders"] = merge_contenders(race.get("contenders", []), wanted)
+            except Exception as err:
+              st.caption(f"Race {race_num}: follow-up for missing runners failed ({err})")
+            return race
 
           # Stage 1: Launch controlled 2-worker PDF parsing (avoids 429 burst throttling)
           raw_extracted_data = []
@@ -1606,6 +1651,17 @@ with tab_handicap:
             except Exception:
               parsed_race_sheet, used_sliced_text = "", False
 
+            # Field check, part 1: the sheet must cover every runner printed on the card.
+            # If the parser dropped any, give the handicapper the full card text instead.
+            card_text = race_page_slices.get(race_num, {}).get("text", "")
+            card_runners = list_card_runners(card_text, parsed_race_sheet)
+            active_runners = find_missing_runners(card_runners, [], race_num, field_scratches)
+            if card_text and (
+                len(parsed_race_sheet) < 400
+                or names_missing_from_text(active_runners, parsed_race_sheet)
+            ):
+              parsed_race_sheet, used_sliced_text = card_text, True
+
             progress_bar.progress(
                 race_num / total_races,
                 text=(
@@ -1629,7 +1685,7 @@ with tab_handicap:
                         [CRITICAL HANDICAPPING DIRECTIVES FOR RACE {race_num}]
                             1. ANALYZE RACE {race_num} ONLY. Follow the regional rules in [MASTER HANDICAPPING RULES - {system_file}] strictly (never apply rules from other regions).
                             2. SCRATCHES ARE ABSOLUTE: Completely exclude scratched horses listed above BEFORE evaluating pace map and barriers.
-                            3. MANDATORY FULL FIELD COVERAGE: Extract and score EVERY active contender (at least 5 to 8 runners, or the entire field if smaller) inside 'contenders'. NEVER return an empty 'contenders' array.
+                            3. MANDATORY FULL FIELD COVERAGE: Score EVERY active runner inside 'contenders', however large the field.{" The active runners are: " + "; ".join(active_runners) + ". Rate an emergency (number ending in e) only if it has gained a start." if active_runners else ""} NEVER return an empty 'contenders' array.
                             4. INCLUDE ALL 6 PILLAR SCORES (speed_score, class_score, pace_fit_score, form_cycle_score, surface_distance_score, connections_score) + morning_line_odds + canonical running_style ('E', 'P', 'S', 'C') + trouble_trip_grade ('None', 'Grade A', 'Grade B') + bounce_risk (true/false) + 'why_top_pick_could_lose'.
                             5. NO ARTIFICIAL SCORE INFLATION: Score each pillar honestly on 55-99. Python applies deterministic post-scratch pace bonuses, trouble-trip upgrades, bounce penalties, and track geometry — do NOT double-add +10/+6 on top!
                             6. STRICT STRING SANITIZATION: NEVER use double quotes (") inside text string fields like 'handicapper_notes'. Use single quotes (') or omit them.
@@ -1673,6 +1729,18 @@ with tab_handicap:
 
                   candidate_race = unwrap_and_normalize_race(parsed_obj, race_num)
                   if len(candidate_race.get("contenders", [])) >= 2:
+                    # Field check, part 2: every active runner must be rated
+                    missing = find_missing_runners(
+                        card_runners, candidate_race["contenders"], race_num, field_scratches
+                    )
+                    if missing:
+                      progress_bar.progress(
+                          race_num / total_races,
+                          text=f"🔎 Race {race_num}: asking again for {len(missing)} missing runner(s)...",
+                      )
+                      candidate_race = request_missing_runners(
+                          race_num, candidate_race, missing, card_text or parsed_race_sheet, cur_model_name
+                      )
                     if enable_devils_advocate:
                       progress_bar.progress(
                           race_num / total_races,
@@ -1681,6 +1749,10 @@ with tab_handicap:
                       candidate_race = run_devils_advocate_pass(
                           race_num, candidate_race, parsed_race_sheet, cur_model_name
                       )
+                    candidate_race["missing_runners"] = find_missing_runners(
+                        card_runners, candidate_race["contenders"], race_num, field_scratches
+                    )
+                    candidate_race["model_used"] = cur_model_name
                     normalized_race = candidate_race
                     break
                   else:
@@ -1706,7 +1778,7 @@ with tab_handicap:
 
           # --- 4. CALIBRATED TRACK WEIGHTS & DETERMINISTIC QUANT ENGINE ---
           track_weights = get_weights_for_track(selected_track)
-          parsed_scratches = parse_scratches_text(scratches)
+          parsed_scratches = field_scratches
 
           # Resolve real track condition for card metadata
           detected_conds = [
@@ -1733,6 +1805,7 @@ with tab_handicap:
                   "live_bias": live_card_bias,
                   "ai_model": active_model_name,
                   "parser_model": active_parser_name,
+                  "engine_version": compute_engine_version(BASE_DIR),
               },
               "races": [],
           }
@@ -1880,6 +1953,15 @@ with tab_handicap:
             lock_thresh = 7.0 if is_sloppy_or_ott else 5.0
             race_has_solo_lock = (top_r >= 90.0 and race_gap >= lock_thresh)
             race_has_best_bet = (race_gap >= 3.0 and not race_has_solo_lock)
+            # Gaps, fair odds and value edges mean nothing when part of the field is unrated
+            missing_runners = race.get("missing_runners") or []
+            if missing_runners:
+              race_has_solo_lock = race_has_best_bet = False
+              new_race["confidence_level"] = "Low"
+              value_summary = {"best_overlay": None, "false_favorite": None, "has_ml_odds": False}
+              st.warning(
+                  f"⚠️ Race {r_num_val}: not rated: {', '.join(missing_runners)}. No bets are suggested for this race. If these horses are scratched, add them to the scratches box and run again."
+              )
 
             # Finalize rich HTML reasoning strings (also renders beautifully in React RaceCard.jsx!)
             for idx_sc, sc in enumerate(scored_contenders):
@@ -1890,6 +1972,9 @@ with tab_handicap:
               prob_str = f"Win {sc.get('win_prob', 0):.0f}% | Fair {sc.get('fair_odds', '')}"
               if sc.get("ml_odds"):
                 prob_str += f" vs ML {sc['ml_odds']}"
+              if missing_runners:
+                prob_str = "Field incomplete, no fair odds"
+                sc["value_tag"], sc["value_edge_pct"] = "", None
               if sc.get("value_tag") and sc["value_tag"] != "Fair Price":
                 tags_all.insert(0, sc["value_tag"])
               tags_all.append(prob_str)
@@ -1927,7 +2012,10 @@ with tab_handicap:
             new_race["has_best_bet"] = race_has_best_bet
 
             # --- DYNAMIC VALUE-AWARE BETTING STRATEGY ENGINE ---
-            new_race["exotic_strategy"] = generate_dynamic_wagers(new_race, is_sloppy_or_ott=is_sloppy_or_ott)
+            if missing_runners:
+              new_race["exotic_strategy"] = f"<b>PASS:</b> field incomplete, not rated: {', '.join(missing_runners)}"
+            else:
+              new_race["exotic_strategy"] = generate_dynamic_wagers(new_race, is_sloppy_or_ott=is_sloppy_or_ott)
             new_race["strategy"] = re.sub(r"<[^>]+>", " ", new_race["exotic_strategy"]).replace("  ", " ").strip()
             data["races"].append(new_race)
 
@@ -1939,6 +2027,9 @@ with tab_handicap:
 
             r1_conf = str(r1.get("confidence_level", ""))
             r2_conf = str(r2.get("confidence_level", ""))
+
+            if any((r.get("raw_features_dump") or {}).get("missing_runners") for r in (r1, r2)):
+              continue  # no doubles through a race with unrated runners
 
             r1_picks = r1.get("selections", [])
             r2_picks = r2.get("selections", [])
@@ -1975,7 +2066,9 @@ with tab_handicap:
           data["daily_doubles"] = daily_doubles
           st.session_state.json_data = data
 
-          anchor_tickets = generate_multi_race_anchors(data["races"])
+          anchor_tickets = generate_multi_race_anchors([
+              r for r in data["races"] if not (r.get("raw_features_dump") or {}).get("missing_runners")
+          ])
           data["daily_doubles"] = anchor_tickets + daily_doubles
 
           st.session_state.json_data = data
@@ -2072,8 +2165,9 @@ with tab_handicap:
                             p4_num, p4_barrier, p4_name, p4_reason, p4_rating,
                             danger_num, danger_barrier, danger_name, danger_reason,
                             rating_gap, has_best_bet, has_solo_lock,
-                            confidence, ai_model, temperature, raw_features, exotic_strategy
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            confidence, ai_model, temperature, raw_features, exotic_strategy,
+                            engine_version, missing_runners
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                 (
                     clean_date_str,
@@ -2110,10 +2204,12 @@ with tab_handicap:
                     has_best_int,
                     has_lock_int,
                     race.get("confidence_level", ""),
-                    meta.get("ai_model", target_model),
+                    (race.get("raw_features_dump") or {}).get("model_used") or meta.get("ai_model", target_model),
                     creativity_temp,
                     json.dumps(race.get("raw_features_dump", {})),
                     strat_str,
+                    meta.get("engine_version", ""),
+                    json.dumps((race.get("raw_features_dump") or {}).get("missing_runners") or []),
                 ),
             )
           conn.commit()
