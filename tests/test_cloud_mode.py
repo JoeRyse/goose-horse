@@ -73,6 +73,17 @@ class CloudModeTest(unittest.TestCase):
     self.assertIsNone(cloud_mode.key_problem("AQ." + "x" * 50, None))
     self.assertIsNone(cloud_mode.key_problem("AQ." + "x" * 50, "503 timeout"))
 
+  def test_errors_never_show_a_key(self):
+    for key in ["AQ." + "Ab-8_x" * 8, "AIza" + "Sy-x_" * 7]:
+      for error in [f'<HttpError 400 when requesting https://x/rest?version=v1beta&key={key} returned "bad">',
+                    f"key {key} refused"]:
+        shown = cloud_mode.hide_keys(error)
+        self.assertNotIn(key[4:12], shown)
+        self.assertIn("hidden", shown)
+        job = cloud_mode.Job("Gosford")
+        job.error(error)
+        self.assertNotIn(key[4:12], job.messages[0][1])
+
   def test_card_check(self):
     self.assertEqual(cloud_mode.check_card(json.dumps(CARD)), CARD)
     bad_track = {**CARD, "meta": {"track": "../../evil", "date": "2026-12-30"}}

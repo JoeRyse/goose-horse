@@ -58,6 +58,7 @@ TRACKS_DIR = os.path.join(BASE_DIR, "tracks")
 
 API_OUTPUT_DIR = os.path.join(BASE_DIR, "api", "output")
 CLOUD_CARDS_DIR = os.path.join(TEMP_DIR, "cloud_cards")
+INLINE_PDF_LIMIT = 14 * 1024 * 1024  # Gemini caps a whole request at 20 MB, and encoding adds a third
 
 for d in [
     DATA_DIR,
@@ -1041,7 +1042,7 @@ if st.sidebar.checkbox("Type a Custom Model Name?"):
 
 if models_fetch_error and api_key:
   with st.sidebar.expander("⚠️ Model list warning"):
-    st.caption(models_fetch_error)
+    st.caption(cloud_mode.hide_keys(models_fetch_error))
 
 creativity_temp = st.sidebar.slider(
     "Creativity (Temperature)",
@@ -1195,7 +1196,14 @@ with tab_handicap:
 
           def get_remote_file():
             with _remote_file_state["lock"]:
+              if _remote_file_state["file"] is None and os.path.getsize(temp_pdf_path) <= INLINE_PDF_LIMIT:
+                # Sent with each request. genai.upload_file fails with Google's newer
+                # "AQ." keys: its first step rejects them as "API key not valid".
+                with open(temp_pdf_path, "rb") as pdf:
+                  _remote_file_state["file"] = {"mime_type": "application/pdf", "data": pdf.read()}
               if _remote_file_state["file"] is None:
+                if api_key.startswith("AQ."):
+                  raise RuntimeError("This PDF is over 14 MB, too large to send with this type of Gemini key. Try a smaller file.")
                 rf = genai.upload_file(temp_pdf_path, mime_type="application/pdf")
                 upload_wait = 0
                 while rf.state.name == "PROCESSING" and upload_wait < 30:
@@ -1639,7 +1647,7 @@ with tab_handicap:
               wanted = [h for h in extra if not names_missing_from_text([h.get("horse_name", "")], " ".join(missing))]
               race["contenders"] = merge_contenders(race.get("contenders", []), wanted)
             except Exception as err:
-              ui.caption(f"Race {race_num}: follow-up for missing runners failed ({err})")
+              ui.caption(f"Race {race_num}: follow-up for missing runners failed ({cloud_mode.hide_keys(err)})")
             return race
 
           # Stage 1: Launch controlled 2-worker PDF parsing (avoids 429 burst throttling)
@@ -1789,7 +1797,7 @@ with tab_handicap:
             if normalized_race and len(normalized_race.get("contenders", [])) >= 1:
               raw_extracted_data.append(normalized_race)
             else:
-              ui.error(f"⚠️ Error analyzing Race {race_num}: {last_err}")
+              ui.error(f"⚠️ Error analyzing Race {race_num}: {cloud_mode.hide_keys(last_err)}")
 
           executor.shutdown(wait=False)
           progress_bar.empty()
@@ -2115,7 +2123,7 @@ with tab_handicap:
           ui.session_state.data_ready = True
 
         except Exception as e:
-          ui.error(f"Error: {e}")
+          ui.error(f"Error: {cloud_mode.hide_keys(e)}")
 
   if st.button(
       f"Analyze {selected_track} card" if cloud_mode.IS_CLOUD else "Analyze Race Card (Preview Only)",

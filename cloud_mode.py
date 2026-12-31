@@ -82,6 +82,12 @@ def clean_key(raw):
   return re.sub(r"[^\x21-\x7e]|[\"'`]", "", raw)
 
 
+def hide_keys(text):
+  """Google's errors can quote the request address, which may contain the key."""
+  text = re.sub(r"([?&]key=)[^&\s\"'>]+", r"\1[hidden]", str(text))
+  return re.sub(r"\b(AIza|AQ\.)[\w.\-]{8,}", "[hidden key]", text)
+
+
 def key_problem(key, google_error):
   """Explains a key Google refused, or returns None. Never repeats any of the key."""
   error = str(google_error or "")
@@ -138,7 +144,7 @@ class Job:
   def _say(self, kind, text):
     if self.stop_requested:
       raise JobStopped()
-    self.messages.append((kind, str(text)))
+    self.messages.append((kind, hide_keys(text)))
 
   def info(self, text):
     self._say("info", text)
@@ -187,7 +193,7 @@ def start_job(analyze, track, cards_dir):
     except JobStopped:
       job.messages.append(("info", "Stopped."))
     except Exception as e:
-      job.messages.append(("error", f"Error: {e}"))
+      job.messages.append(("error", f"Error: {hide_keys(e)}"))
     finally:
       job.running = False
 
