@@ -14,6 +14,10 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+import fresh_modules
+
+fresh_modules.drop_changed(os.path.dirname(os.path.abspath(__file__)))  # before the imports below
+
 import cloud_mode
 import live_odds
 from handicapping_engine import (
