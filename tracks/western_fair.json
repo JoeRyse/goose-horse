@@ -2,11 +2,27 @@
     "type": "Harness",
     "layout": "Half-Mile",
     "passing_lane": true,
-    "bias_notes": "London's bullring. Speed, speed, speed.",
+    "bias_notes": "Where winners raced, January 2 to December 29, 2026 (1252 races): 50% led at the half and 18% were second; 59% led at the three-quarters and 19% were second. Favorites won 47.4%. Early position matters a great deal.",
     "par_adjustment": {
         "tier": "Tier 3 (Half-Mile Bullring Baseline)",
         "lengths": 0.0,
         "points": 0.0
     },
+    "post_bias": "Posts 3 and 4 are best at about 18 to 20%. Posts 1, 2 and 5 win about 13 to 17%. Posts 7 and 8 win about 4 to 10%.",
+    "post_stats": {
+        "how_to_use": "Official starts and wins for posts 1, 2, 3 and so on, in mile races. The app turns these into a rating adjustment itself, so don't score post position.",
+        "period": "January 2 to December 29, 2026",
+        "pace": {
+            "starts": [954, 954, 954, 953, 947, 898, 608, 641, 1],
+            "wins": [159, 145, 185, 182, 119, 82, 33, 52, 0]
+        },
+        "trot": {
+            "starts": [298, 298, 298, 298, 298, 279, 194, 189, 1],
+            "wins": [38, 45, 53, 58, 50, 29, 19, 7, 0]
+        }
+    },
+    "sources": [
+        "https://standardbredcanada.ca/content/post-position-statistics-western-fair-raceway.html"
+    ],
     "region_group": "Canada_Harness"
 }

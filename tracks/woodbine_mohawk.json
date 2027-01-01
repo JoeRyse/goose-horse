@@ -1,40 +1,57 @@
 {
-    "track_code": "WBS",
+    "track_code": "WBSB (past performance lines show Wbsb7/8, or Wbs7/8)",
     "location": "Milton, Ontario, Canada",
     "nicknames": [
         "Mohawk",
         "Woodbine Mohawk Park",
-        "The Mecca of North American Harness Racing",
         "Home of the North America Cup"
     ],
     "courses": {
         "main_track": {
-            "circumference": "7/8 Mile (1,408 metres)",
+            "circumference": "7/8 Mile",
             "surface": "Crushed Limestone",
             "stretch_length": "1,095 feet (334 metres)",
             "passing_lane": false,
-            "bias_notes": "Anti-clockwise. The premier 7/8-mile harness oval in North America featuring wide, sweeping turns and a grueling 1,095-foot home stretch. ABSOLUTELY NO PASSING LANE exists. Pocket-sitters (2nd along the rail) risk getting hopelessly locked in if the pacesetter tires. Second-over (cover-following) and first-over outer-flow trips are heavily favored on firm, fast nights.",
-            "post_bias": "POWER ALLEY (Posts 4, 5 & 6): Posts 4–6 account for over 45% of total wins. Post 6 sits at the ideal speed-acceleration angle off the mobile gate wing. POST 1 SHUFFLE RISK: Post 1 carries a significant penalty for horses lacking top 1st-call gate speed due to the absence of an inside sprint lane. POSTS 9 & 10: Require aggressive early usage or outer cover to overcome wide first-turn entry."
+            "layout": "Two turns. The far turn is wide and sweeping, so horses can build speed into the stretch. Up to 10 start behind the gate.",
+            "bias_notes": "Where winners raced, January 2 to December 28, 2026 (2369 races): 41% led at the half and 17% were second; 44% led at the three-quarters and 20% were second. Favorites won 47.5%. The leader is the most likely winner even with the long stretch. Don't downgrade a horse for front speed, and don't upgrade a closer for the stretch alone.",
+            "trip_notes": "In 65 races from December 19, 2026 to January 1, 2027, by position at the three-quarters: leaders won 24 of 65, the horse in the pocket 11 of 65, second over 11 of 62, first over 8 of 64, third over or wider 8 of 117, and horses further back on the inside 3 of 218. This is a small sample: use it as a lean.",
+            "post_bias": "Posts 5 and 6 win about 18 to 23% of the time. Posts 1 to 4 and 7 win about 9 to 12%, close to average. Posts 8, 9 and 10 win about 7%, 5% and 3%. Post 4 is average, not an advantage."
+        }
+    },
+    "post_stats": {
+        "how_to_use": "Official starts and wins for posts 1, 2, 3 and so on, in mile races. The app turns these into a rating adjustment itself, so don't score post position.",
+        "period": "January 2 to December 28, 2026",
+        "pace": {
+            "starts": [1519, 1519, 1519, 1518, 1516, 1508, 1430, 1249, 910, 543, 13],
+            "wins": [141, 153, 137, 180, 269, 345, 158, 82, 41, 13, 1]
+        },
+        "trot": {
+            "starts": [850, 850, 850, 850, 849, 846, 796, 697, 546, 338, 2],
+            "wins": [80, 78, 105, 86, 152, 175, 80, 51, 30, 14, 0]
         }
     },
     "handicapping_angles": {
-        "no_passing_lane_pocket_trap": "Because Mohawk lacks an inside sprint/passing lane, aggressively penalize non-speed horses drawn inside (Posts 1–2) who are likely to get shuffled back behind a weak pacesetter. Strongly upgrade 1st-over and 2nd-over outer-flow stalkers with clear stretch running room.",
-        "half_mile_bullring_shipper_tax": "Deduct -4.0 points from horses shipping in from 1/2-mile bullrings (Flamboro Downs, Grand River, Western Fair, London). Half-mile specialists accustomed to short 400-foot home straights frequently exhaust themselves trying to sustain momentum down Mohawk's massive 1,095-foot stretch.",
-        "sub_27_final_quarter_requirement": "To win in Preferred, FFA, or upper condition ranks (NW5000+ L5), pacers must possess an individual sub-27.0 second final quarter (L1/4) capability off cover. Upgrade horses coming off fast finishing splits on 7/8 or 1-mile ovals.",
-        "driver_choice_and_elite_pilot_synergy": "Driver intent is critical at Mohawk. Upgrade horses when top pilots (James MacDonald, Louis-Philippe Roy, Doug McNair, Sylvain Filion, Bob McClure) select one entry over another in the official program driver choices.",
-        "trot_vs_pace_gait_stability": "In trotting events (Maple Leaf Trot, Goodtimes lines), horses with any recent break in stride ('b.t.') must be penalized by -3.0 points unless demonstrating a flawless flat qualifier line at Mohawk."
+        "position_by_the_half": "Ask which horse will lead or sit second at the half. A horse likely to be sixth or worse there needs a clear class or speed edge.",
+        "pocket_trip": "There is no passing lane, so the pocket horse needs the leader to keep going or a gap to open. It is still a good trip here. Don't penalize it.",
+        "form_by_track_size": "Form at Mohawk, Hoosier or the Meadowlands is the best guide. Times from half-mile tracks (Flamboro, Western Fair, Grand River) are slower because of the turns. Compare how the horse finished in its field, not the raw time, and don't subtract points just for the shipper.",
+        "last_quarter": "Compare each last quarter with the others in the same race and the weather. In the 65 winter races above, winners' last quarters had a median of 28.2 seconds, and only 5 of 65 were under 27. Never treat a sub-27 last quarter as a requirement.",
+        "drivers_2026": "Wins from starts at Mohawk in 2026 (to December 27): Doug McNair 23% of 1,106, James MacDonald 19% of 1,738, Bob McClure 17% of 1,099, Louis-Philippe Roy 16% of 1,488, Trevor Henry 13% of 916, Travis Cullen 12% of 1,484, Jean Plante 11% of 1,153. When one of these drivers picks between two horses, prefer the chosen one. The odds usually reflect it.",
+        "trainers_2026": "Wins from starts at Mohawk in 2026 (to December 27): David Menary 26% of 537, Kyle Fellows 18% of 717, Gregg McNair 18% of 611, Jamie Copley 17% of 212, Garry Merner 14% of 450, Jodie Cullen 13% of 1,059.",
+        "trotters": "A break in a recent start ('x') is a real risk in trots. Two or more breaks in the last four starts is a serious one."
     },
     "par_adjustment": {
-        "tier": "Tier 1 (Premier North American Harness)",
+        "tier": "Tier 1 (Premier Canadian harness track)",
         "class_rating": 100,
-        "speed_par_offsets": {
-            "pace_preferred_ffa": "+5.0",
-            "pace_nw5000": "+3.5",
-            "trot_preferred": "+4.0",
-            "trot_condition": "+2.5"
-        },
         "lengths": 0.0,
-        "points": 10.0
+        "points": 0.0
     },
-    "region_group": "Canada_Harness"
+    "region_group": "Canada_Harness",
+    "sources": [
+        "https://standardbredcanada.ca/content/post-position-statistics-woodbine-mohawk-park.html",
+        "https://standardbredcanada.ca/content/top-drivers-woodbine-mohawk-park.html",
+        "https://standardbredcanada.ca/content/top-trainers-woodbine-mohawk-park.html",
+        "https://en.wikipedia.org/wiki/Mohawk_Racetrack",
+        "https://harnessracingupdate.com/?p=280475",
+        "Standardbred Canada race charts, December 19, 2026 to January 1, 2027"
+    ]
 }

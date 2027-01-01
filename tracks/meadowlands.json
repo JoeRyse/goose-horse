@@ -1,31 +1,44 @@
 {
     "track_code": "M",
     "location": "East Rutherford, NJ",
-    "nicknames": ["The Big M", "The Mecca of Harness Racing"],
+    "nicknames": [
+        "The Big M",
+        "The Mecca of Harness Racing"
+    ],
     "courses": {
-      "main_track": {
-        "circumference": "1 Mile",
-        "surface": "Crushed Limestone",
-        "stretch_length": "985 feet",
-        "passing_lane": false,
-        "bias_notes": "A massive 1-mile oval. Widely considered the fairest track in harness racing. Broad sweeping turns and a long stretch allow deep closers a legitimate chance.",
-        "post_bias": "Extremely fair. Outside posts (8-10) are a disadvantage, but much less severe than on smaller tracks due to long straightaways."
-      }
+        "main_track": {
+            "circumference": "1 Mile",
+            "surface": "Crushed Limestone",
+            "stretch_length": "985 feet",
+            "passing_lane": false,
+            "bias_notes": "A one-mile oval with two turns. Less speed-favoring than smaller tracks, but don't assume closers have the edge: no measured running-style figures are recorded here yet. Favorites won 42% in 2026.",
+            "post_bias": "January 2 to October 31, 2026: post 5 won 15%, posts 1 to 4 and 6 won 11 to 14%, post 7 won 11%, post 8 won 8%, post 9 won 7% and post 10 won 5%."
+        }
     },
     "handicapping_angles": {
-      "the_class_epicenter": "This is the premier class hub. Horses shipping out of the Meadowlands to regional tracks hold a massive class edge.",
-      "the_long_stretch_swoop": "Heavily upgrade horses with elite final-quarter speed (sub-26 seconds). Front-runners lacking pure stamina get exposed."
+        "the_class_epicenter": "This is the premier class hub. Horses shipping out of the Meadowlands to regional tracks hold a massive class edge.",
+        "the_long_stretch_swoop": "A strong last quarter matters more here than on a half-mile track. Compare it with others in the same race. It is not a reason to downgrade a horse that leads."
     },
     "par_adjustment": {
-      "tier": "Tier 1 (Elite 1-Mile)",
-      "class_rating": 100,
-      "speed_par_offsets": {
-        "pace": "+6.0",
-        "trot": "+5.0"
-      },
-      "lengths": 0.0,
-      "points": 10.0
+        "tier": "Tier 1 (Elite 1-Mile)",
+        "class_rating": 100,
+        "speed_par_offsets": {
+            "pace": "+6.0",
+            "trot": "+5.0"
+        },
+        "lengths": 0.0,
+        "points": 10.0
     },
-    "region_group": "USA_Harness"
-  }
-  
+    "region_group": "USA_Harness",
+    "post_stats": {
+        "how_to_use": "Official starts and wins for posts 1, 2, 3 and so on (paces and trots together). The app turns these into a rating adjustment itself, so don't score post position.",
+        "period": "January 2 to October 31, 2026",
+        "all": {
+            "starts": [1073, 1072, 1072, 1070, 1068, 1057, 1005, 921, 742, 498, 12],
+            "wins": [141, 119, 124, 127, 165, 143, 110, 76, 50, 23, 1]
+        }
+    },
+    "sources": [
+        "https://playmeadowlands.com/news/post-position-stats"
+    ]
+}
