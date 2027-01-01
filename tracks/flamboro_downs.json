@@ -2,11 +2,27 @@
     "type": "Harness",
     "layout": "Half-Mile",
     "passing_lane": true,
-    "bias_notes": "Speed bias. Inside posts critical.",
+    "bias_notes": "Where winners raced, January 1 to December 30, 2026 (1106 races): 51% led at the half and 14% were second; 57% led at the three-quarters and 20% were second. Favorites won 45.7%. Early position matters a great deal.",
     "par_adjustment": {
         "tier": "Tier 3 (Half-Mile Bullring Baseline)",
         "lengths": 0.0,
         "points": 0.0
     },
+    "post_bias": "Posts 1 to 5 win about 13 to 19%, with post 4 best. Posts 7 to 9 win about 3 to 8%.",
+    "post_stats": {
+        "how_to_use": "Official starts and wins for posts 1, 2, 3 and so on, in mile races. The app turns these into a rating adjustment itself, so don't score post position.",
+        "period": "January 1 to December 30, 2026",
+        "pace": {
+            "starts": [865, 865, 865, 865, 865, 844, 737, 504, 511],
+            "wins": [142, 111, 114, 163, 134, 95, 53, 21, 33]
+        },
+        "trot": {
+            "starts": [241, 241, 241, 241, 241, 234, 200, 137, 147],
+            "wins": [41, 39, 36, 45, 40, 14, 16, 7, 5]
+        }
+    },
+    "sources": [
+        "https://standardbredcanada.ca/content/post-position-statistics-flamboro-downs.html"
+    ],
     "region_group": "Canada_Harness"
 }

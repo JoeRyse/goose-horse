@@ -2,11 +2,27 @@
     "type": "Harness",
     "layout": "5/8 Mile",
     "passing_lane": true,
-    "bias_notes": "Summer track. Fair 5/8 layout.",
+    "bias_notes": "Where winners raced, June 6 to August 29, 2026 (221 races): 48% led at the half and 15% were second; 54% led at the three-quarters and 20% were second. Favorites won 39.2%. Early position matters a great deal.",
     "par_adjustment": {
         "tier": "Tier 2 (Mid-Size)",
         "lengths": 0.0,
         "points": 5.0
     },
+    "post_bias": "Small sample. Posts 4 to 6 did best. Posts 7 to 9 were weakest in paces.",
+    "post_stats": {
+        "how_to_use": "Official starts and wins for posts 1, 2, 3 and so on, in mile races. The app turns these into a rating adjustment itself, so don't score post position.",
+        "period": "June 6 to August 29, 2026",
+        "pace": {
+            "starts": [161, 161, 161, 161, 160, 159, 148, 116, 58],
+            "wins": [18, 21, 21, 24, 34, 21, 11, 9, 3]
+        },
+        "trot": {
+            "starts": [60, 60, 60, 60, 60, 60, 55, 42, 29],
+            "wins": [6, 6, 7, 12, 6, 11, 6, 5, 2]
+        }
+    },
+    "sources": [
+        "https://standardbredcanada.ca/content/post-position-statistics-georgian-downs.html"
+    ],
     "region_group": "Canada_Harness"
 }

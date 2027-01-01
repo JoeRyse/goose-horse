@@ -23,6 +23,7 @@ import live_odds
 from handicapping_engine import (
     ALL_WEATHER,
     DIRT,
+    HARNESS_PROGRAM_KEY,
     TURF,
     US_PROGRAM_KEY,
     name_surface,
@@ -36,6 +37,7 @@ from handicapping_engine import (
     analyze_race_pace_map,
     build_fallback_model_chain,
     calculate_composite_rating,
+    choose_system_file,
     compute_field_probabilities_and_value,
     fetch_available_gemini_models,
     filter_scratched_contenders,
@@ -48,7 +50,9 @@ from handicapping_engine import (
     parse_scratches_text,
     pick_default_handicapper_model,
     pick_default_parser_model,
+    read_harness_program,
     recommended_max_output_tokens,
+    runner_key,
     compute_engine_version,
     describe_scratches,
     find_missing_runners,
@@ -537,6 +541,8 @@ def load_track_catalog():
       try:
         with open(filepath, "r", encoding="utf-8") as f:
           data = json.load(f)
+          if data.get("closed"):
+            continue
           raw_group = str(data.get("region_group", "")).upper()
 
           if "HARNESS" in raw_group:
@@ -1288,35 +1294,7 @@ with tab_handicap:
               return _remote_file_state["file"]
 
           # --- DYNAMIC REGIONAL SYSTEM PROMPT RESOLVER ---
-          region_str = str(selected_region).upper()
-          category_str = str(selected_category).upper()
-          track_str = str(selected_track).upper()
-
-          if any(
-              k in region_str or k in track_str or region_str.startswith("AU") or track_str.startswith("AU")
-              for k in ["AUSTRALIA", "AUS", "NEW ZEALAND", "NZ", "AU"]
-          ):
-            system_file = "system_aus.md"
-          elif "HARNESS" in category_str or "HARNESS" in track_str or "HARNESS" in region_str:
-            system_file = "system_harness.md"
-          elif any(
-              k in region_str or k in track_str
-              for k in ["EUROPE", "UK", "UNITED KINGDOM", "IRELAND", "GB"]
-          ):
-            system_file = "system_uk.md"
-          elif any(
-              k in region_str or k in track_str
-              for k in ["ASIA", "HONG KONG", "JAPAN", "SINGAPORE", "KOREA"]
-          ):
-            system_file = "system_asia.md"
-          elif any(
-              k in region_str or k in track_str
-              for k in ["USA", "US", "UNITED STATES", "CANADA"]
-          ):
-            system_file = "system_usa.md"
-          else:
-            system_file = "system_usa.md"  # Fallback default
-
+          system_file = choose_system_file(selected_category, selected_region, selected_track)
           logic_path = os.path.join(LOGIC_DIR, system_file)
 
           if os.path.exists(logic_path):
@@ -1365,7 +1343,38 @@ with tab_handicap:
                 printed, main_surface, all_weather_races, r_num, current_track_profile, off_turf=is_global_off_turf
             )
 
+          # Harness programs print no race numbers on the past performance pages, so each race is
+          # sent to Gemini as its own pages instead of the whole program.
+          harness_program = read_harness_program(uploaded_file.getvalue()) if selected_category == "Harness" else {}
+
+          def harness_gait(r_num):
+            race_info = harness_program.get(r_num)
+            return f"{race_info['distance']} {race_info['gait']}" if race_info else ""
+
+          def harness_note(r_num):
+            if selected_category != "Harness":
+              return ""
+            which = (
+                f"The attached PDF holds only Race {r_num}, a {harness_gait(r_num)}. Its race number isn't printed on the page. "
+                if r_num in harness_program
+                else ""
+            )
+            post_note = (
+                "Do not score post position in any pillar: the app adds this track's measured win rate for each post afterwards. "
+                if current_track_profile.get("post_stats")
+                else ""
+            )
+            return f"[HARNESS] {which}{post_note}{HARNESS_PROGRAM_KEY}"
+
+          def race_pdf(r_num):
+            """That race's pages alone when they are known, otherwise the whole program."""
+            if r_num in harness_program:
+              return {"mime_type": "application/pdf", "data": harness_program[r_num]["pdf"]}
+            return get_remote_file()
+
           def surface_note(r_num):
+            if selected_category == "Harness":
+              return harness_gait(r_num) or "State today's gait, for example '1 Mile Pace' or '1 Mile Trot'. Never write 'Dirt'."
             surface = todays_surface(r_num)
             if not surface:
               return "Detect from PDF / race conditions"
@@ -1452,6 +1461,9 @@ with tab_handicap:
           if manual_races_input and manual_races_input > 0:
             total_races = int(manual_races_input)
             ui.info(f"⚙️ Manual override set: **{total_races} Races**")
+          elif harness_program:
+            total_races = len(harness_program)
+            ui.success(f"📋 Read **{total_races} harness races** from the program, each on its own.")
           else:
             total_races = None
 
@@ -1515,8 +1527,10 @@ with tab_handicap:
             ui.success(f"📋 Detected **{total_races} Races** on today's card.")
 
           # Smart per-race PDF page slicer (eliminates cross-race hallucination & slashes token usage)
-          race_page_slices = slice_pdf_pages_by_race(temp_pdf_path, total_races)
-          if race_page_slices:
+          race_page_slices = {} if harness_program else slice_pdf_pages_by_race(temp_pdf_path, total_races)
+          if harness_program:
+            pass
+          elif race_page_slices:
             ui.caption(f"✂️ Smart PDF Slicer isolated **{len(race_page_slices)}/{total_races}** races cleanly (zero cross-race bleed).")
           else:
             # Scanned / non-sliceable PDF: pre-upload once before launching workers
@@ -1640,6 +1654,7 @@ with tab_handicap:
             Include:
             TODAY'S SURFACE: {surface_note(r_num)}
             {US_PROGRAM_KEY if printed_surfaces else ""}
+            {harness_note(r_num)}
             1. Race {r_num} exact distance, surface, going/track condition, class/grade, purse, and race conditions.
             2. Every active (non-scratched) runner in the field: Program #, Post/Barrier, Horse Name, Morning Line Odds (verbatim), Jockey/Driver, Trainer, Weight/Claim/Medications/Gear changes.
             3. Running Style (E, P, S, C), early pace call positions, fractional/sectional splits, last 3-5 Speed Figures & Class Ratings (note any huge career-top spike for bounce risk!), class transitions, recent finishes, track/distance/wet/direction record, workouts/trials, and trouble-trip comment lines.
@@ -1651,10 +1666,10 @@ with tab_handicap:
             payloads = []
             if race_slice and len(race_slice.get("text", "")) >= 400:
               payloads.append([f"{extract_prompt}\n\n[RAW PROGRAM TEXT FOR RACE {r_num}]\n{race_slice['text']}"])
-            payloads.append("REMOTE_PDF")
+            payloads.append("PDF")
 
             for payload_item in payloads:
-              req_payload = [extract_prompt, get_remote_file()] if payload_item == "REMOTE_PDF" else payload_item
+              req_payload = [extract_prompt, race_pdf(r_num)] if payload_item == "PDF" else payload_item
               for p_name in parser_fallback_chain[:2]:
                 try:
                   p_model = genai.GenerativeModel(
@@ -1666,7 +1681,7 @@ with tab_handicap:
                   )
                   p_resp = p_model.generate_content(req_payload)
                   if p_resp and p_resp.text and len(p_resp.text.strip()) > 160:
-                    return p_resp.text.strip(), (payload_item != "REMOTE_PDF")
+                    return p_resp.text.strip(), (payload_item != "PDF")
                 except Exception:
                   time.sleep(1.0)
                   continue
@@ -1709,6 +1724,7 @@ with tab_handicap:
                 audited = unwrap_and_normalize_race(a_obj, race_num)
                 audited_list = audited.get("contenders", [])
                 # The audit may re-score runners but must not drop any
+                audited["race_number"] = race_num
                 if len(audited_list) >= 2 and len(audited_list) >= len(candidate_race.get("contenders", [])):
                   return audited
             except Exception:
@@ -1778,7 +1794,11 @@ with tab_handicap:
             # Field check, part 1: the sheet must cover every runner printed on the card.
             # If the parser dropped any, give the handicapper the full card text instead.
             card_text = race_page_slices.get(race_num, {}).get("text", "")
-            card_runners = list_card_runners(card_text, parsed_race_sheet)
+            card_runners = (
+                harness_program[race_num]["runners"]
+                if race_num in harness_program
+                else list_card_runners(card_text, parsed_race_sheet)
+            )
             active_runners = find_missing_runners(card_runners, [], race_num, field_scratches)
             if card_text and (
                 len(parsed_race_sheet) < 400
@@ -1801,6 +1821,7 @@ with tab_handicap:
                         [TODAY'S SURFACE FOR RACE {race_num}] {surface_note(race_num)}
                         [OFF-THE-TURF] {ott_note}
                         {"[HOW TO READ PAST SURFACES] " + US_PROGRAM_KEY if printed_surfaces else ""}
+                        {harness_note(race_num)}
                         [LIVE OBSERVED CARD BIAS] {live_card_bias}
                         [OFFICIAL SCRATCHES & UPDATES]
                         {scratches if scratches.strip() else "No scratches provided."}
@@ -1821,7 +1842,7 @@ with tab_handicap:
             if used_sliced_text and len(parsed_race_sheet) >= 400:
               handicap_payload = [race_user_prompt]
             else:
-              handicap_payload = [race_user_prompt, get_remote_file()]
+              handicap_payload = [race_user_prompt, race_pdf(race_num)]
 
             normalized_race = None
             last_err = None
@@ -1854,6 +1875,7 @@ with tab_handicap:
                       parsed_obj = json.loads(repair_json(sanitized))
 
                   candidate_race = unwrap_and_normalize_race(parsed_obj, race_num)
+                  candidate_race["race_number"] = race_num  # only this race was asked for
                   if len(candidate_race.get("contenders", [])) >= 2:
                     # Field check, part 2: every active runner must be rated
                     missing = find_missing_runners(
@@ -1940,7 +1962,17 @@ with tab_handicap:
           for race in raw_extracted_data:
             r_num_val = race.get("race_number", 0)
             raw_dist_surf = str(race.get("distance_surface", ""))
-            confirmed_surface = todays_surface(r_num_val, raw_dist_surf)
+            if r_num_val in harness_program:
+              # Gait, distance and morning line come from the program, never from Gemini's reading
+              raw_dist_surf = race["distance_surface"] = harness_gait(r_num_val)
+              printed_lines = {
+                  runner_key(h["name"]): h["morning_line_odds"] for h in harness_program[r_num_val]["runners"]
+              }
+              for h in race.get("contenders", []):
+                h["morning_line_odds"] = printed_lines.get(
+                    runner_key(h.get("horse_name", "")), h.get("morning_line_odds", "")
+                )
+            confirmed_surface = "" if selected_category == "Harness" else todays_surface(r_num_val, raw_dist_surf)
             if confirmed_surface and name_surface(raw_dist_surf) != confirmed_surface:
               raw_dist_surf = set_distance_surface(raw_dist_surf, confirmed_surface)
               race["distance_surface"] = raw_dist_surf

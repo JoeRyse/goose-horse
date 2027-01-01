@@ -899,6 +899,7 @@ def calculate_composite_rating(
     dist_low = str(race_dist or "").lower()
     cond_low = str(track_cond or "").lower()
     track_clean = normalize_track_key(track_name)
+    harness = is_harness_race(race_dist, race_surf, track_profile)
 
     # --- A. DETERMINISTIC POST-SCRATCH PACE MAP ADJUSTMENT (No Double Counting) ---
     pace_delta = 0.0
@@ -1015,6 +1016,14 @@ def calculate_composite_rating(
         elif style == "C":
             geo_delta -= 2.0
 
+    # Harness: measured win rates by post, where the track profile has them
+    if harness:
+        gait = "trot" if "trot" in f"{dist_low} {surf_low}" else "pace" if "pace" in f"{dist_low} {surf_low}" else ""
+        post_delta = harness_post_adjustment(bar_int, gait, track_profile)
+        if abs(post_delta) >= 0.1:
+            score += post_delta
+            breakdown["harness_post"] = round(post_delta, 1)
+
     if abs(geo_delta) >= 0.1:
         # Scale slightly if decomposed pillars already priced geometry
         geo_adj = geo_delta * (0.75 if has_decomposed else 1.0)
@@ -1023,7 +1032,9 @@ def calculate_composite_rating(
 
     # --- F. WET TRACK & OFF-THE-TURF PHYSICS ---
     wet_delta = 0.0
-    if any(k in cond_low for k in ["sloppy", "muddy", "sealed"]):
+    if harness:
+        pass  # these bonuses describe Thoroughbreds on dirt and turf, not limestone harness tracks
+    elif any(k in cond_low for k in ["sloppy", "muddy", "sealed"]):
         if style == "E" and 1 <= bar_int <= 4:
             wet_delta += 3.5
         elif style == "P" and 1 <= bar_int <= 5:
@@ -1405,7 +1416,140 @@ def slice_pdf_pages_by_race(pdf_path, total_races):
 
 
 # ==========================================
-# 9. TODAY'S SURFACE (checked against the program, never guessed)
+# 9. HARNESS RACING
+# ==========================================
+
+# "1 MILE TROT      HARRAH'S PHILADELPHIA - Thursday Evening December 31, 2026": starts each race
+# in this harness program. The race number is not printed on the page.
+_HARNESS_RACE_PAGE_RE = re.compile(
+    r"^\s*\d[\d /]*\s*MILES?\s+(?:TROT|PACE)\b[^\n]* - \w+day\b", re.IGNORECASE
+)
+# "1st: 1 Mile Trot, Purse $16026" on the entries pages at the front
+_HARNESS_ENTRY_RE = re.compile(
+    r"^\s*(\d{1,2})(?:st|nd|rd|th):\s*(\d[\d /]*\s*Miles?)\s+(Trot|Pace)\b[^\n]*$", re.IGNORECASE | re.MULTILINE
+)
+_HARNESS_ENTRY_NUMBER_RE = re.compile(r"^[ \t]*\d{1,2}[A-Z]?[ \t]*$", re.MULTILINE)
+_HARNESS_ENTRY_RUNNER_RE = re.compile(
+    r"^[ \t]*(\d{1,2}[A-Z]?)[ \t]*\n([^\n]+?) \((\d+-\d+|even|scr?)\)", re.IGNORECASE | re.MULTILINE
+)
+
+HARNESS_PROGRAM_KEY = (
+    "How to read this program's past performance lines. Small raised digits are fifths of a second in times"
+    " and lengths in running positions, and text copied from the PDF runs them together:"
+    " '564' is 56.4, '1251' is 1:25.1, '1541' is 1:54.1, '284' is 28.4; '21\u00bd' is 2nd by 1\u00bd lengths, '33\u00be' is 3rd"
+    " by 3\u00be lengths, '1nk' is 1st by a neck and '1020\u00be' is 10th by 20\u00be lengths."
+    " 'o' after a position is parked outside and 'oo' is three wide, 'x' is a break in stride, 'i' is interference,"
+    " and 'QUA' is a qualifier (not a betting race). A line reads: date, race and track with its size (no size means a half-mile track,"
+    " M1 is the one-mile Meadowlands, Wbsb is Woodbine Mohawk), condition, purse and class, leader's times at the quarter,"
+    " half, three-quarters and finish, then this horse's post, its position at the quarter, half, three-quarters, stretch and"
+    " finish, its own last quarter, its own finish time, its odds and its driver."
+)
+
+
+def is_harness_race(race_dist="", race_surf="", track_profile=None):
+    """True for a trot or pace, or any race at a track that only races harness horses."""
+    if re.search(r"\b(?:trot|pace)\b", f"{race_dist} {race_surf}", re.IGNORECASE):
+        return True
+    profile = track_profile or {}
+    return "HARNESS" in str(profile.get("region_group", "")).upper() and not profile.get("dual_catalog")
+
+
+def choose_system_file(category, region, track=""):
+    """The rules file for a meeting. Harness comes first: the other files are for Thoroughbreds."""
+    if "HARNESS" in str(category).upper():
+        return "system_harness.md"
+    if "UK" in str(track).upper().split():
+        return "system_uk.md"
+    return {
+        "AUSTRALIA": "system_aus.md",
+        "NEW ZEALAND": "system_aus.md",
+        "EUROPE": "system_uk.md",
+        "ASIA": "system_asia.md",
+    }.get(str(region).upper(), "system_usa.md")
+
+
+def read_harness_program(pdf_bytes):
+    """
+    Returns {race_num: {"distance", "gait", "runners": [...], "pdf": bytes of that race's pages}}
+    for a harness program with entries at the front and one race per page after them.
+    Returns {} for any other program, or when the two parts don't agree.
+    """
+    try:
+        import fitz
+
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+            sorted_texts = [page.get_text("text", sort=True) or "" for page in doc]
+            races = read_harness_entries([page.get_text("text") or "" for page in doc])
+            pages = harness_race_pages(sorted_texts)
+            if not races or sorted(races) != sorted(pages):
+                return {}
+            for race_num, page_nums in pages.items():
+                first_page = re.sub(r"\s+", " ", sorted_texts[page_nums[0]][:200]).upper()
+                if f"{races[race_num]['distance']} {races[race_num]['gait']}".upper() not in first_page:
+                    return {}
+                with fitz.open() as part:
+                    for page_num in page_nums:
+                        part.insert_pdf(doc, from_page=page_num, to_page=page_num)
+                    races[race_num]["pdf"] = part.tobytes(garbage=3, deflate=True)
+            return races
+    except Exception:
+        return {}
+
+
+def read_harness_entries(page_texts):
+    """Every race's distance, gait and runners, from a harness program's entries pages."""
+    races = {}
+    for text in page_texts:
+        heads = list(_HARNESS_ENTRY_RE.finditer(text))
+        for i, head in enumerate(heads):
+            block = text[head.end(): heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+            runners = [
+                {"number": m.group(1), "name": m.group(2).strip(), "morning_line_odds": m.group(3)}
+                for m in _HARNESS_ENTRY_RUNNER_RE.finditer(block)
+            ]
+            every_runner_read = len(runners) == len(_HARNESS_ENTRY_NUMBER_RE.findall(block)) >= 2
+            if int(head.group(1)) in races or not every_runner_read:
+                return {}
+            races[int(head.group(1))] = {
+                "distance": " ".join(head.group(2).split()), "gait": head.group(3).title(), "runners": runners,
+            }
+    return races
+
+
+def harness_race_pages(page_texts):
+    """{race_num: [page indexes]}, counting race pages in order. Returns {} if the count is ever in doubt."""
+    pages, race = {}, 0
+    for idx, text in enumerate(page_texts):
+        continued = _CONTINUED_PATTERNS[1].search(text[:1400])
+        if continued:
+            if int(continued.group(1)) != race:
+                return {}
+            pages[race].append(idx)
+        elif _HARNESS_RACE_PAGE_RE.match(text):
+            race += 1
+            pages[race] = [idx]
+    return pages
+
+
+def harness_post_adjustment(post, gait, track_profile):
+    """
+    Rating points for a post, from the track's published starts and wins ("post_stats").
+    ln(post's win rate / average) x 5.5 is the full effect on the win-probability scale
+    (tau in compute_field_probabilities_and_value). Half is used, because the model may already
+    have allowed for the post and better horses may draw better posts. Small samples shrink to zero.
+    """
+    stats = (track_profile or {}).get("post_stats") or {}
+    table = stats.get(str(gait or "").lower()) or stats.get("all")
+    if not table or not 1 <= post <= len(table["starts"]):
+        return 0.0
+    starts, wins = table["starts"], table["wins"]
+    average = sum(wins) / sum(starts)
+    rate = (wins[post - 1] + 100 * average) / (starts[post - 1] + 100)
+    return max(-4.0, min(4.0, 0.5 * 5.5 * math.log(rate / average)))
+
+
+# ==========================================
+# 10. TODAY'S SURFACE (checked against the program, never guessed)
 # ==========================================
 
 DIRT, ALL_WEATHER, TURF = "Dirt", "All Weather", "Turf"
@@ -1518,7 +1662,7 @@ def set_distance_surface(distance_surface, surface):
 
 
 # ==========================================
-# 10. FIELD CHECK (catches runners dropped between the card and the ratings)
+# 11. FIELD CHECK (catches runners dropped between the card and the ratings)
 # ==========================================
 
 # "Le Smoke (NZ) (128)  35 To 1  Sire: ..." with the number a line or two below (Australian program)
