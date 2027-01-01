@@ -16,7 +16,18 @@ import streamlit.components.v1 as components
 
 import cloud_mode
 import track_record
+import live_odds
 from handicapping_engine import (
+    ALL_WEATHER,
+    DIRT,
+    TURF,
+    US_PROGRAM_KEY,
+    name_surface,
+    non_turf_surfaces,
+    read_us_race_headers_from_pdf,
+    resolve_race_surface,
+    scheduled_surface,
+    set_distance_surface,
     FALLBACK_HANDICAPPER_MODELS,
     FALLBACK_PARSER_MODELS,
     analyze_race_pace_map,
@@ -82,6 +93,12 @@ DB_PATH = os.path.join(LOGS_DIR, "master_betting_history.db")
 def normalize_model_name(name, available_ids=None):
   """Cleans Gemini model strings without overriding valid models selected from the user's API key."""
   return engine_normalize_model_name(name, available_ids=available_ids)
+
+
+@st.cache_data(max_entries=4, show_spinner=False)
+def printed_race_surfaces(pdf_bytes):
+  """Cached because every click reruns the whole page."""
+  return read_us_race_headers_from_pdf(pdf_bytes)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -871,6 +888,10 @@ def generate_meeting_html(data, region_override, is_preview_mode=False):
     if pace_summary:
       html += f"""<div style="padding:8px 20px; background:#eff6ff; border-bottom:1px solid #bfdbfe; font-size:0.88rem; color:#1e3a8a; font-weight:700;">⏱️ PACE MAP: {pace_summary}</div>"""
 
+    if r.get("live_odds_at"):
+      late = ", ".join(f"#{h['number']} {h['name']}" for h in r.get("late_scratches", []))
+      html += f"""<div style="padding:8px 20px; background:#ecfdf5; border-bottom:1px solid #a7f3d0; font-size:0.88rem; color:#065f46; font-weight:700;">📡 Value uses the odds at {r['live_odds_at']}{f'. Scratched since the analysis: {late}' if late else ''}</div>"""
+
     html += f"""
         <div class="picks-grid">
         <div class="pick-box {top_class}"><b>{top_label}: #{top.get('number','')} {top_name}</b><br><small>{top.get('reason','')}</small></div>"""
@@ -895,7 +916,8 @@ def generate_meeting_html(data, region_override, is_preview_mode=False):
       if win_p:
         rating_cell += f"<br><small>{win_p:.0f}% | Fair {fair_o}</small>"
       if ml_o:
-        rating_cell += f"<br><small>ML: {ml_o}" + (f" ({val_tag})" if val_tag and val_tag != "Fair Price" else "") + "</small>"
+        live_o = s.get("live_odds")
+        rating_cell += f"<br><small>{f'ML: {ml_o}<br>Now: {live_o}' if live_o else f'ML: {ml_o}'}" + (f" ({val_tag})" if val_tag and val_tag != "Fair Price" else "") + "</small>"
       html += f"<tr{style}><td>{s.get('number')}</td><td>{s.get('name')}</td><td>{rating_cell}</td><td>{s.get('reason')}</td></tr>"
 
     if risk_note:
@@ -1166,8 +1188,45 @@ with tab_handicap:
         "🚫 Off Turf",
         value=False,
         key="tab1_ott_toggle",
-        help="Check when turf races are moved to the main dirt track.",
+        help="Check when turf races are moved to the dirt or all-weather track.",
     )
+
+  # Races the program doesn't mark look the same on dirt and on all-weather, so the app
+  # must be told which it is rather than let Gemini guess.
+  printed_surfaces, program_date = printed_race_surfaces(uploaded_file.getvalue()) if uploaded_file else ({}, None)
+  unmarked_races = [r for r, s in printed_surfaces.items() if not s]
+  track_surfaces = non_turf_surfaces(current_track_profile)
+  main_surface, all_weather_races, surface_missing = "", [], False
+  if track_surfaces == {DIRT, ALL_WEATHER} and uploaded_file and (unmarked_races or not printed_surfaces):
+    expected = scheduled_surface(current_track_profile, program_date or cloud_mode.today())
+    if not expected and "Synthetic" in selected_going:
+      expected = ALL_WEATHER
+    surface_choices = [DIRT, ALL_WEATHER] + (["Some of each"] if unmarked_races else [])
+    main_surface = st.selectbox(
+        "🛤️ Surface for races not marked turf",
+        surface_choices,
+        index=surface_choices.index(expected) if expected else None,
+        placeholder="Choose the surface",
+        key=f"surface_{selected_track}_{program_date}_{expected}",
+    ) or ""
+    if main_surface == "Some of each":
+      all_weather_races = st.multiselect(
+          "All-weather races (the rest run on dirt)", unmarked_races, key=f"aw_races_{selected_track}_{program_date}"
+      )
+      main_surface = DIRT
+      surface_missing = not all_weather_races
+    elif unmarked_races:
+      surface_missing = not main_surface
+    if unmarked_races:
+      st.caption(
+          f"This program doesn't print the surface for {len(unmarked_races)} of its {len(printed_surfaces)} races."
+          + (f" {selected_track} is scheduled to race on {expected.lower()} that day." if expected else "")
+          + " Check it against the track's entries."
+      )
+  elif len(track_surfaces) == 1:
+    main_surface = next(iter(track_surfaces)) if unmarked_races else ""
+  elif unmarked_races and selected_region == "USA":
+    main_surface = DIRT  # no US track without listed courses has an all-weather surface
 
   scratches = st.text_area(
       "📋 Scratchings / Updates (e.g., R1: 2, 5 | R3: #4 Horse Name)",
@@ -1290,11 +1349,35 @@ with tab_handicap:
               if selected_going != "Auto-Detect from PDF"
               else "Detect from PDF / race conditions"
           )
-          ott_note = (
-              "YES — ALL TURF RACES MOVED TO DIRT (Re-evaluate using dirt speed figures, dirt PPs, dirt-sire pedigree, and prioritize MTO entrants!)"
-              if off_turf_toggle or any(k in scratches.lower() for k in ["off the turf", "off turf", "off-turf", "moved to dirt"])
-              else "No (unless noted in scratches)"
+          is_global_off_turf = off_turf_toggle or any(
+              k in scratches.lower() for k in ["off the turf", "off turf", "off-turf", "moved to dirt"]
           )
+          off_turf_surface = resolve_race_surface(TURF, "", [], 0, current_track_profile, off_turf=True)
+          if not is_global_off_turf:
+            ott_note = "No (unless noted in scratches)"
+          elif off_turf_surface == ALL_WEATHER:
+            ott_note = "YES — ALL TURF RACES MOVED TO ALL-WEATHER (Re-evaluate using all-weather form first, then turf form, and prioritize MTO entrants!)"
+          else:
+            ott_note = "YES — ALL TURF RACES MOVED TO DIRT (Re-evaluate using dirt speed figures, dirt PPs, dirt-sire pedigree, and prioritize MTO entrants!)"
+
+          def todays_surface(r_num, read_by_model=""):
+            """The confirmed surface for a race, or "" when it was never confirmed."""
+            printed = printed_surfaces.get(r_num)
+            if printed is None and name_surface(read_by_model) == TURF:
+              printed = TURF
+            if printed is None and not main_surface:
+              return ""
+            return resolve_race_surface(
+                printed, main_surface, all_weather_races, r_num, current_track_profile, off_turf=is_global_off_turf
+            )
+
+          def surface_note(r_num):
+            surface = todays_surface(r_num)
+            if not surface:
+              return "Detect from PDF / race conditions"
+            if r_num not in printed_surfaces:
+              surface = f"{surface}, unless the program marks this race as turf"
+            return f"{surface}. This is confirmed, so don't infer another surface. Use only the track profile notes for this surface."
 
           # --- 1. SYSTEM INSTRUCTION (Strict Persona, Anti-Double-Count & v8 6-Pillar Schema) ---
           system_instruction = f"""
@@ -1561,6 +1644,8 @@ with tab_handicap:
             Extract ALL past performance and race card data for RACE {r_num} ONLY for {selected_track}.
             OFFICIAL SCRATCHES TO EXCLUDE: {scratches if scratches.strip() else "None"}
             Include:
+            TODAY'S SURFACE: {surface_note(r_num)}
+            {US_PROGRAM_KEY if printed_surfaces else ""}
             1. Race {r_num} exact distance, surface, going/track condition, class/grade, purse, and race conditions.
             2. Every active (non-scratched) runner in the field: Program #, Post/Barrier, Horse Name, Morning Line Odds (verbatim), Jockey/Driver, Trainer, Weight/Claim/Medications/Gear changes.
             3. Running Style (E, P, S, C), early pace call positions, fractional/sectional splits, last 3-5 Speed Figures & Class Ratings (note any huge career-top spike for bounce risk!), class transitions, recent finishes, track/distance/wet/direction record, workouts/trials, and trouble-trip comment lines.
@@ -1719,7 +1804,9 @@ with tab_handicap:
                         [TASK] Deeply handicap Race {race_num} ONLY for {selected_track}.
                         [TRACK PROFILE] {current_track_profile}
                         [TODAY'S GOING / CONDITION] {effective_going_note}
+                        [TODAY'S SURFACE FOR RACE {race_num}] {surface_note(race_num)}
                         [OFF-THE-TURF] {ott_note}
+                        {"[HOW TO READ PAST SURFACES] " + US_PROGRAM_KEY if printed_surfaces else ""}
                         [LIVE OBSERVED CARD BIAS] {live_card_bias}
                         [OFFICIAL SCRATCHES & UPDATES]
                         {scratches if scratches.strip() else "No scratches provided."}
@@ -1858,23 +1945,23 @@ with tab_handicap:
 
           for race in raw_extracted_data:
             r_num_val = race.get("race_number", 0)
-            is_global_off_turf = off_turf_toggle or any(
-                k in scratches.lower()
-                for k in ["off the turf", "off turf", "off-turf", "moved to dirt"]
-            )
             raw_dist_surf = str(race.get("distance_surface", ""))
+            confirmed_surface = todays_surface(r_num_val, raw_dist_surf)
+            if confirmed_surface and name_surface(raw_dist_surf) != confirmed_surface:
+              raw_dist_surf = set_distance_surface(raw_dist_surf, confirmed_surface)
+              race["distance_surface"] = raw_dist_surf
             raw_surf = (
                 raw_dist_surf.split(" ")[-1]
                 if " " in raw_dist_surf
                 else ""
             )
             if is_global_off_turf and "turf" in raw_dist_surf.lower():
-              parsed_surf = "Dirt"
+              parsed_surf = "Synthetic" if off_turf_surface == ALL_WEATHER else "Dirt"
             elif "dirt" in raw_dist_surf.lower():
               parsed_surf = "Dirt"
             elif "turf" in raw_dist_surf.lower():
               parsed_surf = "Turf"
-            elif any(k in raw_dist_surf.lower() for k in ["tapeta", "poly", "synth", "awt"]):
+            elif any(k in raw_dist_surf.lower() for k in ["tapeta", "poly", "synth", "awt", "all weather", "all-weather"]):
               parsed_surf = "Synthetic"
             elif "sand" in raw_dist_surf.lower():
               parsed_surf = "Sand"
@@ -1946,7 +2033,7 @@ with tab_handicap:
                   race_dist=raw_dist_surf,
                   field_size=len(active_contenders),
                   track_cond=race_cond_context,
-                  is_off_turf=is_global_off_turf,
+                  is_off_turf=is_global_off_turf and parsed_surf != "Synthetic",
                   live_bias=live_card_bias,
                   track_profile=current_track_profile,
               )
@@ -2156,6 +2243,8 @@ with tab_handicap:
   ):
     if not uploaded_file or not api_key:
       st.error("Please provide an API Key and a PDF file.")
+    elif surface_missing:
+      st.error("Choose the surface for the races the program doesn't mark, then analyze.")
     elif cloud_mode.IS_CLOUD:
       st.session_state.data_ready = False
       cloud_mode.start_job(analyze_card, selected_track, CLOUD_CARDS_DIR)
@@ -2180,6 +2269,45 @@ with tab_handicap:
   if st.session_state.data_ready:
     st.markdown("---")
     st.success("✅ Analysis Complete! Review below.")
+
+    def show_updated_race(new_race):
+      """Puts a recalculated race back into the card on screen."""
+      card = st.session_state.json_data
+      st.session_state.json_data = card = {
+          **card, "races": [new_race if r["number"] == new_race["number"] else r for r in card["races"]]
+      }
+      st.session_state.html_content = generate_meeting_html(card, selected_region)
+      st.session_state.preview_html = generate_meeting_html(card, selected_region, is_preview_mode=True)
+      st.rerun()
+
+    priced_races = {r["number"]: r for r in (st.session_state.json_data or {}).get("races", []) if r.get("all_contenders")}
+    if priced_races:
+      with st.expander("📡 Update value with current odds (no Gemini run)"):
+        odds_race = priced_races[st.selectbox("Race", list(priced_races), key="odds_race")]
+        odds_text = st.text_area(
+            "Current odds",
+            placeholder="1 5-2, 2 8-1, 3 EVEN, 4 SCR",
+            help="Type each horse's number and odds, or paste this race's odds board with the horses' names.",
+            key=f"odds_text_{odds_race['number']}",
+        )
+        uses_to_one = str(st.session_state.json_data["meta"].get("jurisdiction", "")) in ("USA", "Canada")
+        new_odds, unread = live_odds.read_odds(odds_text, odds_race, to_one=uses_to_one)
+        if new_odds:
+          st.caption("✅ Odds read: " + ", ".join(f"#{n} {p}" for n, p in new_odds.items()))
+        if unread:
+          st.warning("Couldn't read: " + ", ".join(unread))
+        without = [f"#{h['number']}" for h in odds_race["all_contenders"] if str(h["number"]).upper() not in new_odds]
+        if new_odds and without:
+          st.caption(f"No current odds for {', '.join(without)}, so they won't be given a value.")
+        if live_odds.SCRATCHED in new_odds.values():
+          st.caption("Win chances will be shared among the remaining horses. The pace map isn't redone, so analyze again if the scratched horse was likely to lead.")
+        try:
+          if st.button("Update value", type="primary", disabled=not new_odds, key="update_value_btn"):
+            show_updated_race(live_odds.update_race(odds_race, new_odds, at=cloud_mode.today().strftime("%I:%M %p").lstrip("0")))
+          if odds_race.get("live_odds_at") and st.button("Go back to the morning line", key="reset_value_btn"):
+            show_updated_race(live_odds.update_race(odds_race, {}))
+        except ValueError as e:
+          st.error(str(e))
 
     col1, col2, col3 = st.columns([1, 1, 3])
     with col1:
