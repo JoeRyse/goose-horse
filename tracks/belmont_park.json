@@ -9,40 +9,42 @@
     ],
     "courses": {
         "main_dirt": {
-            "circumference": "1 1/4 Miles (10 Furlongs / 2,011 metres)",
-            "surface": "Dirt (Modernized sandy loam cushion with engineered banking)",
-            "stretch_length": "1,097 feet (334 metres)",
-            "bias_notes": "Counter-clockwise (left-handed). Completely reconstructed as part of NYRA's $455M Belmont Park redevelopment project. Reduced from the legacy 1.5-mile track to a modern 1 1/4-mile dirt oval with 1,097ft home straight. The new dirt surface provides improved consistency and drainage. Off-pace stalkers ('P') and strong-finishing swoopers ('S' and 'C' styles) have ample stretch length to run down early leaders in route races.",
-            "post_bias": "FAIR BARRIER DISTRIBUTION: The 1 1/4-mile oval and sweeping 1,097ft home straight eliminate extreme barrier draw penalties. Over 6f, 7f, 1 Mile, 1 1/8M, and 1 1/4M distances, barrier draws are fair across all positions."
+            "circumference": "1 1/2 Miles",
+            "surface": "Dirt (limestone base, clay pad; the same construction as Saratoga's main track)",
+            "stretch_length": "About 1,223 feet (the finish line moved about 125 feet down the stretch in the rebuild)",
+            "in_use": "September 18 to December 6, 2026. Not used in winter.",
+            "bias_notes": "Rebuilt and reopened September 18, 2026. No reliable running-style bias is established yet. Treat as neutral.",
+            "post_bias": "No reliable post bias is established yet. Treat as neutral."
         },
         "tapeta_synthetic": {
-            "circumference": "1 Mile (8 Furlongs / 1,609 metres)",
-            "surface": "Synthetic (Tapeta all-weather surface)",
-            "stretch_length": "1,097 feet (334 metres)",
-            "bias_notes": "Counter-clockwise (left-handed). Brand new 1-mile Tapeta synthetic track constructed inside the main dirt track — NYRA's first all-weather synthetic surface. Handles winter racing and rainy off-turf transfers cleanly without surface deterioration. Favors horses with proven synthetic (Woodbine, Gulfstream Tapeta, Turfway, Presque Isle) or turf form.",
-            "post_bias": "INSIDE TO MID DRAWS ADVANTAGEOUS: Draws 1 through 6 save ground into the first turn of 1-mile Tapeta route races."
+            "circumference": "1 Mile",
+            "surface": "Synthetic (Tapeta 12.0 all-weather: silica sand, polymer fibers and wax)",
+            "stretch_length": "Not published",
+            "in_use": "The only racing surface from December 10, 2026 into March 2027, and the surface for races taken off the turf.",
+            "layout": "Left-handed, inside the turf courses. Routes of 1 1/16 to 1 3/16 miles start in the homestretch and go two turns.",
+            "bias_notes": "New surface with little history. Early reports say off-pace runners have done a little better than leaders, more so as distance increases. This is a slight lean, not a rule: allow at most 1 point either way in pace_fit_score, and never downgrade a clear lone speed horse for it.",
+            "post_bias": "No reliable post bias is established yet. Treat as neutral."
         },
         "outer_turf": {
-            "circumference": "1 1/8 Miles (9 Furlongs / 1,811 metres)",
-            "surface": "Turf (Cool-season grass mixture with sub-surface drainage)",
-            "stretch_length": "1,097 feet (334 metres)",
-            "bias_notes": "Counter-clockwise (left-handed). Broad outer turf course with wide, sweeping turns. Extremely fair to all running styles.",
-            "post_bias": "FAIR POST POSITIONS."
+            "circumference": "About 1 1/4 Miles (Widener)",
+            "surface": "Turf (Kentucky bluegrass)",
+            "in_use": "Not used in winter.",
+            "bias_notes": "Rebuilt for 2026, reduced from 1 5/16 miles. No reliable running-style bias is established yet. Treat as neutral.",
+            "post_bias": "No reliable post bias is established yet. Treat as neutral."
         },
         "inner_turf": {
-            "circumference": "1 Mile (8 Furlongs / 1,609 metres)",
-            "surface": "Turf",
-            "stretch_length": "1,097 feet (334 metres)",
-            "bias_notes": "Counter-clockwise (left-handed). Inner turf course featuring tighter turns. Elevates tactical speed ('P' style) and inside ground-saving trips.",
-            "post_bias": "Inside barrier positions (1-5) hold a distinct advantage."
+            "circumference": "Slightly over 1 1/8 Miles",
+            "surface": "Turf (Kentucky bluegrass)",
+            "in_use": "Not used in winter.",
+            "bias_notes": "Rebuilt for 2026, reduced from 1 3/16 miles. No reliable running-style bias is established yet. Treat as neutral.",
+            "post_bias": "No reliable post bias is established yet. Treat as neutral."
         }
     },
     "handicapping_angles": {
-        "new_belmont_redevelopment_and_belmont_stakes": "Home of the Belmont Stakes ($2M G1 - 1 1/4M, 3rd leg of the Triple Crown), Metropolitan Handicap ('Met Mile' $1M G1), Manhattan Stakes ($1M G1), Ogden Phipps (G1), Acorn (G1), and Frizette (G1). Class ratings represent elite Tier 1 international grade (+4.0 pts class angle).",
-        "tapeta_synthetic_all_weather_transition": "The new 1-mile Tapeta synthetic track takes over off-turf races and winter meeting dates. Heavily upgrade horses with proven synthetic form (Woodbine, Gulfstream Tapeta, Turfway, Presque Isle, Fair Grounds) or high turf-to-synthetic pedigree ratings (+3.5 pts synthetic specialty angle).",
-        "chad_brown_pletcher_nyra_super_stables": "Elite NYRA stables (Chad Brown, Todd Pletcher, Christophe Clement, Linda Rice, William Mott, Brad Cox) dominate New Belmont cards across dirt, turf, and Tapeta.",
-        "420m_stretch_swooper_capability": "In 1 Mile, 1 1/8M, and 1 1/4M dirt routes, early leaders ('E' style) that set aggressive early fractions fold in the 1,097ft stretch. Favor mid-pack stalkers ('P') and closing swoopers ('S' / 'C') with proven late 300m sectional endurance.",
-        "typical_distances": "Dirt: 6f, 6.5f, 7f, 1 Mile, 1 1/8M, 1 1/4M (Belmont Stakes). Tapeta: 5.5f, 6f, 1 Mile, 1 1/16M. Turf: 5.5f, 6f, 1 Mile, 1 1/8M, 1 1/4M, 1 1/2M."
+        "use_todays_surface_only": "Use only the course notes for the surface stated for today's race. Dirt and turf notes say nothing about a Tapeta race.",
+        "form_on_tapeta": "In surface_distance_score, weigh form in this order for a Tapeta race: Belmont Tapeta since December 2026, then other synthetic tracks (Woodbine, Turfway, Gulfstream Tapeta, Presque Isle), then turf, then dirt. Trainers say Tapeta rides closer to turf than to dirt. A dirt-only horse is unproven here, not disqualified.",
+        "old_belmont_form": "The track reopened on September 18, 2026 with entirely new surfaces. 'BEL' races before that date were run on the old track, and 'BAQ' races were run at Aqueduct. Count them as ordinary dirt or turf form, never as course form here. Dirt races at Belmont since September 2026 are not Tapeta form either.",
+        "typical_distances": "Tapeta: 5 1/2f, 6f, 1 1/16M, 1 1/8M, 1 3/16M, and longer marathons such as 1 5/8M."
     },
     "par_adjustment": {
         "tier": "Tier 1 (Elite NYRA Triple Crown Metro HQ)",
@@ -51,10 +53,29 @@
             "dirt_sprint": "+3.5",
             "dirt_route": "+4.0",
             "turf": "+3.5",
-            "synthetic": "+3.0"
+            "synthetic": "0 (new surface, no par established)"
         },
         "lengths": 0.0,
         "points": 0.0
     },
-    "region_group": "USA_Thoroughbred"
+    "region_group": "USA_Thoroughbred",
+    "racing_surface_schedule": [
+        {
+            "from": "2026-12-10",
+            "to": "2027-03-14",
+            "surface": "All Weather",
+            "note": "NYRA runs the winter meet only on Tapeta. The closing date isn't announced; March 14 is the last stakes day listed so far."
+        }
+    ],
+    "off_turf_surface": "All Weather",
+    "sources": [
+        "https://www.nyra.com/belmont/news/nyra-announces-opening-of-main-track-and-tapeta-at-belmont-park/",
+        "https://www.nyra.com/belmont/news/belmont-park-winter-meet-attracts-in-excess-of-1800-horses/",
+        "https://www.drf.com/news/belmont-park-ready-its-next-chapter",
+        "https://en.wikipedia.org/wiki/Belmont_Park",
+        "https://inthemoneypodcast.com/belmont-park-track-diagram/",
+        "https://paulickreport.com/news/the-biz/belmont-park-winter-stakes-schedule-distance-changes-to-withers-gotham-suburban",
+        "https://www.horseracingnation.com/news/Red_Smith_2026_Odds_and_analysis_for_Tapeta_test_at_Belmont_123",
+        "https://okanejohn.com/blog/belmont-parks-new-winter-track-is-already-rewriting-the-racing-calendar"
+    ]
 }

@@ -6,6 +6,7 @@ Shared by app2.py (inference & UI) and run_optimizer.py (historical replay optim
 so live ratings and backtest weights are 100% mathematically aligned.
 """
 
+from datetime import datetime
 from fractions import Fraction
 import hashlib
 import json
@@ -595,7 +596,8 @@ def decimal_to_fair_odds_str(dec_odds):
 def compute_field_probabilities_and_value(scored_contenders, tau=5.5):
     """
     Converts final field ratings into calibrated Softmax win probabilities,
-    fair odds, morning-line value edges (EV %), and detects False Favorites.
+    fair odds, value edges (EV %), and detects False Favorites. Value is judged on
+    current odds once any have been entered, otherwise on the morning line.
     Mutates & returns (scored_contenders, race_value_summary).
     """
     if not scored_contenders:
@@ -605,10 +607,14 @@ def compute_field_probabilities_and_value(scored_contenders, tau=5.5):
     exps = [math.exp((float(c.get("rating", 75.0)) - max_r) / tau) for c in scored_contenders]
     sum_exp = sum(exps) or 1.0
 
-    # Gather parsed morning-line implied probabilities for takeout-adjusted comparison
+    # Once current odds are in, a horse without them gets no value: the two prices don't mix
+    price_key = "live_odds" if any(c.get("live_odds") for c in scored_contenders) else "ml_odds"
+    price_label = "Now" if price_key == "live_odds" else "ML"
+
+    # Gather parsed implied probabilities for takeout-adjusted comparison
     raw_ml_probs = []
     for c in scored_contenders:
-        ml_dec = parse_odds_to_decimal(c.get("ml_odds"))
+        ml_dec = parse_odds_to_decimal(c.get(price_key))
         c["ml_decimal"] = ml_dec
         raw_ml_probs.append((1.0 / ml_dec) if ml_dec else 0.0)
 
@@ -667,12 +673,12 @@ def compute_field_probabilities_and_value(scored_contenders, tau=5.5):
             false_favorite = {
                 "number": fav.get("number", ""),
                 "name": fav.get("name", ""),
-                "ml_odds": fav.get("ml_odds", ""),
+                "ml_odds": fav.get(price_key, ""),
                 "rank": fav_idx + 1,
                 "model_prob": fav.get("win_prob", 0.0),
                 "fair_odds": fav.get("fair_odds", ""),
                 "reason": (
-                    f"ML Favorite #{fav.get('number')} {fav.get('name')} ({fav.get('ml_odds')}) ranks #{fav_idx + 1} "
+                    f"{'Current' if price_label == 'Now' else 'ML'} Favorite #{fav.get('number')} {fav.get('name')} ({fav.get(price_key)}) ranks #{fav_idx + 1} "
                     f"in model ({fav.get('win_prob', 0):.0f}% fair win prob, Fair {fav.get('fair_odds')})"
                     + (" + Bounce Risk!" if fav_bounce else ".")
                 ),
@@ -682,6 +688,7 @@ def compute_field_probabilities_and_value(scored_contenders, tau=5.5):
         "best_overlay": best_overlay,
         "false_favorite": false_favorite,
         "has_ml_odds": valid_ml_count >= 2,
+        "price_label": price_label,
     }
     return scored_contenders, summary
 
@@ -1119,6 +1126,7 @@ def generate_value_wagers(race, is_sloppy_or_ott=False):
     value_summary = race.get("value_summary") or {}
     best_overlay = value_summary.get("best_overlay")
     false_fav = value_summary.get("false_favorite")
+    price_label = value_summary.get("price_label", "ML")
 
     wager_lines = []
     lock_threshold = 7.0 if is_sloppy_or_ott else 5.0
@@ -1136,7 +1144,7 @@ def generate_value_wagers(race, is_sloppy_or_ott=False):
     elif is_solo_lock and is_severe_underlay:
         wager_lines.append(
             f"<b>🎯 TIER 1 WIN (VALUE GUARD):</b> $10 Win on <b>#{top_num} {top_name}</b> "
-            f"(Solo Lock +{gap:.1f} pts, but ML underlay — key in Exotics/Multi-Race{fair_str})"
+            f"(Solo Lock +{gap:.1f} pts, but {price_label} underlay — key in Exotics/Multi-Race{fair_str})"
         )
     elif gap >= 3.0 and not is_severe_underlay:
         wager_lines.append(
@@ -1148,7 +1156,7 @@ def generate_value_wagers(race, is_sloppy_or_ott=False):
             f"<b>🎯 WIN:</b> $10 Win on <b>#{top_num} {top_name}</b> (Gap: +{gap:.1f} pts{fair_str})"
         )
     else:
-        reason_pass = "ML Underlay" if is_severe_underlay else f"Tight Gap: +{gap:.1f} pts"
+        reason_pass = f"{price_label} Underlay" if is_severe_underlay else f"Tight Gap: +{gap:.1f} pts"
         wager_lines.append(
             f"<b>🎯 WIN:</b> PASS Win Wager ({reason_pass} on #{top_num} {top_name}{fair_str})"
         )
@@ -1186,11 +1194,11 @@ def generate_value_wagers(race, is_sloppy_or_ott=False):
         ov_num = best_overlay.get("number", "")
         ov_name = best_overlay.get("name", "")
         ov_ev = best_overlay.get("value_edge_pct", 0)
-        ov_ml = best_overlay.get("ml_odds", "")
+        ov_ml = best_overlay.get("live_odds") or best_overlay.get("ml_odds", "")
         ov_fair = best_overlay.get("fair_odds", "")
         wager_lines.append(
             f"<b>💎 VALUE OVERLAY:</b> $5 Win/Place on <b>#{ov_num} {ov_name}</b> "
-            f"(ML {ov_ml} vs Fair {ov_fair} | +{ov_ev:.0f}% EV)"
+            f"({price_label} {ov_ml} vs Fair {ov_fair} | +{ov_ev:.0f}% EV)"
         )
     elif danger_horse and danger_num and danger_num != top_num:
         danger_gap = top_score - danger_score
@@ -1397,7 +1405,120 @@ def slice_pdf_pages_by_race(pdf_path, total_races):
 
 
 # ==========================================
-# 9. FIELD CHECK (catches runners dropped between the card and the ratings)
+# 9. TODAY'S SURFACE (checked against the program, never guessed)
+# ==========================================
+
+DIRT, ALL_WEATHER, TURF = "Dirt", "All Weather", "Turf"
+
+_SURFACE_WORDS = [
+    (ALL_WEATHER, re.compile(r"all[\s\-]?weather|tapeta|poly(?:track)?\b|synth|\bawt\b", re.IGNORECASE)),
+    (TURF, re.compile(r"turf|grass", re.IGNORECASE)),
+    (DIRT, re.compile(r"dirt", re.IGNORECASE)),
+]
+
+# "7 1/2 Furlongs Turf      FAIR GROUNDS - Thursday, December 31, 2026" (US program): the first
+# line of each race. The surface is printed only for turf; dirt and all-weather look the same.
+_US_RACE_HEADER_RE = re.compile(
+    r"^\s*(\d[\d /]*(?:Furlongs?|Mile\(s\)|Miles?|M(?: \d+ Yards)?)\b[^\n]*?)\s{2,}[^\n]*? - \w+day,? (\w+ \d{1,2}, \d{4})",
+)
+
+# How the same program marks the surface of past races, as its text comes out of the PDF
+US_PROGRAM_KEY = (
+    "In the past performance lines of this program, a letter just before a race's distance is its surface:"
+    " u = all-weather (synthetic), D = turf, d = inner turf, x = taken off the turf, no letter = dirt."
+    " For example 'u 5 1/2f' is an all-weather race and '6f' is a dirt race."
+)
+
+
+def name_surface(text):
+    """The surface named in the text (Dirt, All Weather or Turf), or "" when none is."""
+    for surface, pattern in _SURFACE_WORDS:
+        if pattern.search(str(text or "")):
+            return surface
+    return ""
+
+
+def read_us_race_headers(page_texts):
+    """
+    Returns ({race_num: printed surface or ""}, card date or None) for US programs that start
+    each race on its own page. Returns ({}, None) for any other program.
+    """
+    surfaces, card_date, race = {}, None, 0
+    for text in page_texts:
+        continued = _CONTINUED_PATTERNS[1].search(text[:1400])
+        if continued:
+            if int(continued.group(1)) != race:
+                return {}, None  # lost count, so don't claim to know any race
+            continue
+        header = _US_RACE_HEADER_RE.match(text)
+        if header and not re.search(r"\b(?:trot|pace)\b", header.group(1), re.IGNORECASE):
+            race += 1
+            surfaces[race] = name_surface(header.group(1))
+            try:
+                card_date = datetime.strptime(header.group(2), "%B %d, %Y").date()
+            except ValueError:
+                pass
+    return surfaces, card_date
+
+
+def read_us_race_headers_from_pdf(pdf_bytes):
+    """read_us_race_headers for an uploaded PDF. Returns ({}, None) if it can't be read."""
+    try:
+        import fitz
+
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+            return read_us_race_headers([page.get_text("text", sort=True) or "" for page in doc])
+    except Exception:
+        return {}, None
+
+
+def non_turf_surfaces(track_profile):
+    """Which of Dirt and All Weather a track has, from its profile. Empty when the profile doesn't say."""
+    found = set()
+    courses = (track_profile or {}).get("courses")
+    for course in courses.values() if isinstance(courses, dict) else []:
+        surface = name_surface(course.get("surface") if isinstance(course, dict) else course)
+        if surface in (DIRT, ALL_WEATHER):
+            found.add(surface)
+    return found
+
+
+def scheduled_surface(track_profile, card_date):
+    """The one surface the track races on that day, or "" when its schedule doesn't say."""
+    day = str(card_date or "")[:10]
+    for period in (track_profile or {}).get("racing_surface_schedule", []):
+        if period["from"] <= day <= period["to"]:
+            return period["surface"]
+    return ""
+
+
+def resolve_race_surface(printed, main_surface, all_weather_races, race_num, track_profile, off_turf=False):
+    """
+    Today's surface for one race. `printed` is what the program says; `main_surface` is the
+    confirmed surface for races the program doesn't mark. Returns "" when nobody has said.
+    """
+    if printed == TURF:
+        if off_turf:
+            return (track_profile or {}).get("off_turf_surface") or DIRT
+        return TURF
+    if printed:
+        return printed
+    if race_num in all_weather_races:
+        return ALL_WEATHER
+    return main_surface
+
+
+def set_distance_surface(distance_surface, surface):
+    """Replaces whatever surface the text names: ("6 Furlongs Dirt", "All Weather") -> "6 Furlongs All Weather"."""
+    distance = re.sub(
+        r"\(?\b(?:(?:main|inner|outer|widener)\s+)?(?:all[\s\-]?weather|tapeta|polytrack|poly|synthetic|awt|turf|grass|dirt)\b(?:\s+(?:track|course))?\)?",
+        " ", str(distance_surface or ""), flags=re.IGNORECASE,
+    )
+    return f"{' '.join(distance.split()).strip(' ,-')} {surface}".strip()
+
+
+# ==========================================
+# 10. FIELD CHECK (catches runners dropped between the card and the ratings)
 # ==========================================
 
 # "Le Smoke (NZ) (128)  35 To 1  Sire: ..." with the number a line or two below (Australian program)

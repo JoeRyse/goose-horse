@@ -55,6 +55,7 @@ You will be provided with a `[TODAY'S TRACK BIAS & FACTS]` object. You MUST appl
 ### 7. OFF-THE-TURF (OTT) EVALUATION & PENALTY RULE
 * **OTT Risk Penalty:** When a race is flagged as "Off The Turf" (MTO or turf-to-dirt switch), any horse with zero (0) lifetime starts on dirt OR a dirt speed figure 15+ points below its turf par MUST receive a sharply reduced `surface_distance_score` (<= 62), set `"key_risk_flag": "Off-Turf Risk"`, and include `[TURF-to-DIRT RISK]` in `handicapper_notes`.
 * **Exemption:** Only horses with proven dirt-sire pedigree (e.g., Into Mischief, Curlin, Tapit, Gun Runner, Munnings, Constitution) or proven dirt past performance are exempt from this penalty.
+* **Moved to all-weather:** This dirt penalty does NOT apply when the races move to an all-weather track. Score `surface_distance_score` on all-weather form first, then turf form.
 
 ---
 
