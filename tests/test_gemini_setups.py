@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import importlib.util
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -116,6 +117,10 @@ def rated(prompt, skip=()):
 class PageTest(unittest.TestCase):
 
   def setUp(self):
+    if importlib.util.find_spec("track_record"):  # never put these made-up cards in the real record
+      saver = mock.patch("track_record.save_card", lambda *args, **kwargs: (True, ""))
+      saver.start()
+      self.addCleanup(saver.stop)
     # The page writes to these files, which are part of the repository
     for path in ("logs/master_betting_history.db", "temp/current_card.pdf"):
       path = os.path.join(ROOT, path)
