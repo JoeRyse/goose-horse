@@ -1275,6 +1275,12 @@ _CONTINUED_PATTERNS = [
 ]
 
 
+# "6 Furlongs   BELMONT PARK - Thursday, December 31, 2026": the top of a race's first page in the US program
+_US_RACE_START_RE = re.compile(
+    r"^\s*(?:about\s+)?\d[^\n]{0,60}?\b(?:furlongs?|miles?|mile\(s\)|yards)\b[^\n]* - \w+day, \w+ \d{1,2}, \d{4}", re.IGNORECASE
+)
+
+
 def _compact_page_text(text):
     """Collapses layout padding, which is about half of a sorted PDF page's characters."""
     text = re.sub(r"[ \t]{3,}", "  ", text or "")
@@ -1305,13 +1311,18 @@ def _race_pages_from_labels(page_texts):
         labels.append(found)
     if not has_continued:
         return {}
+    # Cover and statistics pages come before the first race and belong to none
+    first_start = next((i for i, text in enumerate(page_texts) if _US_RACE_START_RE.search(text)), 0)
+    if any(labels[:first_start]):
+        first_start = 0
 
     pages = {}
     pending = []  # unlabelled pages since the last labelled one
     prev_race = 0
     for idx, label in enumerate(labels):
         if label is None:
-            pending.append(idx)
+            if idx >= first_start:
+                pending.append(idx)
             continue
         race, is_continuation = label
         if race < prev_race:

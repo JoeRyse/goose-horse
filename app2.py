@@ -20,6 +20,8 @@ fresh_modules.drop_changed(os.path.dirname(os.path.abspath(__file__)))  # before
 
 import cloud_mode
 import live_odds
+import gemini_api
+import setup_compare
 from handicapping_engine import (
     ALL_WEATHER,
     DIRT,
@@ -1259,9 +1261,11 @@ with tab_handicap:
 
   # `ui` is `st` on the PC. In the cloud it is a background job, so nothing in
   # here may call `st` directly.
-  def analyze_card(ui):
+  def analyze_card(ui, one_call=False):
       with ui.spinner(
-          f"⚡ Parsing PDF with {parser_model} ➔ 🧠 Handicapping with"
+          f"🧠 Handicapping with {target_model}, one call per race..."
+          if one_call
+          else f"⚡ Parsing PDF with {parser_model} ➔ 🧠 Handicapping with"
           f" {target_model} (Temp: {creativity_temp})..."
       ):
         try:
@@ -1271,6 +1275,20 @@ with tab_handicap:
 
           import threading
           _remote_file_state = {"file": None, "lock": threading.Lock()}
+          meter = gemini_api.Meter()
+
+          def ask(model_name, payload, generation_config, system=None):
+            """Sends one request and counts its cost. Returns the reply's text."""
+            if one_call:
+              return gemini_api.generate(
+                  model_name, payload if isinstance(payload, list) else [payload], api_key, meter, system=system or "",
+                  temperature=generation_config.get("temperature"),
+                  max_output_tokens=generation_config.get("max_output_tokens", 8192),
+              )
+            model = genai.GenerativeModel(model_name, system_instruction=system, generation_config=generation_config)
+            reply = model.generate_content(payload)
+            meter.add_sdk(model_name, reply)
+            return reply.text
 
           def get_remote_file():
             with _remote_file_state["lock"]:
@@ -1508,14 +1526,12 @@ with tab_handicap:
               )
               try:
                 rf_detect = get_remote_file()
-                pre_model = genai.GenerativeModel(
-                    normalize_model_name(parser_model, all_model_ids),
-                    generation_config={"response_mime_type": "application/json"},
+                count_text = ask(
+                    normalize_model_name(target_model if one_call else parser_model, all_model_ids),
+                    [detector_prompt, rf_detect],
+                    {"response_mime_type": "application/json"},
                 )
-                count_response = pre_model.generate_content(
-                    [detector_prompt, rf_detect]
-                )
-                count_json = json.loads(clean_json_string(count_response.text))
+                count_json = json.loads(clean_json_string(count_text))
                 total_races = int(count_json.get("total_races", 8))
               except Exception:
                 total_races = 8
@@ -1542,7 +1558,11 @@ with tab_handicap:
           active_parser_name = normalize_model_name(parser_model, all_model_ids)
           active_model_name = normalize_model_name(target_model, all_model_ids)
           parser_fallback_chain = build_fallback_model_chain(active_parser_name, active_parser_name, all_model_ids)
-          handicap_fallback_chain = build_fallback_model_chain(active_model_name, active_parser_name, all_model_ids)
+          handicap_fallback_chain = (
+              [active_model_name]
+              if one_call
+              else build_fallback_model_chain(active_model_name, active_parser_name, all_model_ids)
+          )
           parser_max_tokens = recommended_max_output_tokens(active_parser_name, models_by_id)
 
           field_scratches = parse_scratches_text(scratches)
@@ -1672,16 +1692,9 @@ with tab_handicap:
               req_payload = [extract_prompt, race_pdf(r_num)] if payload_item == "PDF" else payload_item
               for p_name in parser_fallback_chain[:2]:
                 try:
-                  p_model = genai.GenerativeModel(
-                      p_name,
-                      generation_config={
-                          "temperature": 0.05,
-                          "max_output_tokens": parser_max_tokens,
-                      },
-                  )
-                  p_resp = p_model.generate_content(req_payload)
-                  if p_resp and p_resp.text and len(p_resp.text.strip()) > 160:
-                    return p_resp.text.strip(), (payload_item != "PDF")
+                  p_text = ask(p_name, req_payload, {"temperature": 0.05, "max_output_tokens": parser_max_tokens})
+                  if p_text and len(p_text.strip()) > 160:
+                    return p_text.strip(), (payload_item != "PDF")
                 except Exception:
                   time.sleep(1.0)
                   continue
@@ -1709,18 +1722,18 @@ with tab_handicap:
             """
             try:
               audit_tokens = recommended_max_output_tokens(model_name, models_by_id)
-              a_model = genai.GenerativeModel(
+              a_text = ask(
                   model_name,
-                  system_instruction=system_instruction,
-                  generation_config={
+                  audit_prompt,
+                  {
                       "response_mime_type": "application/json",
                       "temperature": max(0.05, creativity_temp),
                       "max_output_tokens": audit_tokens,
                   },
+                  system=system_instruction,
               )
-              a_resp = a_model.generate_content(audit_prompt)
-              if a_resp and a_resp.text:
-                a_obj = json.loads(repair_json(clean_json_string(a_resp.text)))
+              if a_text:
+                a_obj = json.loads(repair_json(clean_json_string(a_text)))
                 audited = unwrap_and_normalize_race(a_obj, race_num)
                 audited_list = audited.get("contenders", [])
                 # The audit may re-score runners but must not drop any
@@ -1731,7 +1744,7 @@ with tab_handicap:
               pass
             return candidate_race
 
-          def request_missing_runners(race_num, race, missing, sheet, model_name):
+          def request_missing_runners(race_num, race, missing, sheet, model_name, say):
             """Asks once more for runners on the card that the first reply left out."""
             follow_up = f"""
             Race {race_num} at {selected_track}: your ratings left out these active runners: {"; ".join(missing)}.
@@ -1746,74 +1759,34 @@ with tab_handicap:
             {sheet}
             """
             try:
-              f_model = genai.GenerativeModel(
+              f_text = ask(
                   model_name,
-                  system_instruction=system_instruction,
-                  generation_config={
+                  follow_up if sheet else [follow_up, race_pdf(race_num)],
+                  {
                       "response_mime_type": "application/json",
                       "temperature": creativity_temp,
                       "max_output_tokens": recommended_max_output_tokens(model_name, models_by_id),
                   },
+                  system=system_instruction,
               )
-              f_resp = f_model.generate_content(follow_up)
-              f_obj = json.loads(repair_json(clean_json_string(f_resp.text)))
+              f_obj = json.loads(repair_json(clean_json_string(f_text)))
               extra = unwrap_and_normalize_race(f_obj, race_num).get("contenders", [])
               wanted = [h for h in extra if not names_missing_from_text([h.get("horse_name", "")], " ".join(missing))]
               race["contenders"] = merge_contenders(race.get("contenders", []), wanted)
             except Exception as err:
-              ui.caption(f"Race {race_num}: follow-up for missing runners failed ({cloud_mode.hide_keys(err)})")
+              say(note=f"Race {race_num}: follow-up for missing runners failed ({cloud_mode.hide_keys(err)})")
             return race
 
-          # Stage 1: Launch controlled 2-worker PDF parsing (avoids 429 burst throttling)
-          raw_extracted_data = []
-          progress_bar = ui.progress(
-              0,
-              text=f"⚡ Stage 1: {active_parser_name} parsing {total_races} races from PDF...",
-          )
-
-          executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-          parse_futures = {
-              r_num: executor.submit(parse_race_from_pdf, r_num)
-              for r_num in range(1, total_races + 1)
-          }
-
-          # Stage 2: Deep Race-by-Race Handicapping with user-selected model
-          for race_num in range(1, total_races + 1):
-            progress_bar.progress(
-                (race_num - 0.5) / total_races,
-                text=(
-                    f"📄 {active_parser_name} extracting Race {race_num} of"
-                    f" {total_races}..."
-                ),
-            )
-            try:
-              parsed_race_sheet, used_sliced_text = parse_futures[race_num].result(timeout=75)
-            except Exception:
-              parsed_race_sheet, used_sliced_text = "", False
-
-            # Field check, part 1: the sheet must cover every runner printed on the card.
-            # If the parser dropped any, give the handicapper the full card text instead.
-            card_text = race_page_slices.get(race_num, {}).get("text", "")
-            card_runners = (
-                harness_program[race_num]["runners"]
-                if race_num in harness_program
-                else list_card_runners(card_text, parsed_race_sheet)
-            )
+          def rate_race(race_num, parsed_race_sheet, used_sliced_text, card_text, card_runners, say):
+            """Scores one race. Returns (race, None) or (None, the last error). May run in a thread, so it never calls `ui`."""
             active_runners = find_missing_runners(card_runners, [], race_num, field_scratches)
-            if card_text and (
-                len(parsed_race_sheet) < 400
-                or names_missing_from_text(active_runners, parsed_race_sheet)
-            ):
-              parsed_race_sheet, used_sliced_text = card_text, True
-
-            progress_bar.progress(
-                race_num / total_races,
-                text=(
-                    f"🧠 {active_model_name} handicapping Race {race_num} of"
-                    f" {total_races}..."
-                ),
+            # With no list of runners to check against, ask for one in the same reply
+            list_runners_note = (
+                "7. ADD ONE MORE KEY to the race object, before 'contenders': \"runners_on_card\": \"1|Horse Name; 2|Horse Name\","
+                " naming every runner printed for this race that isn't scratched."
+                if one_call and not card_runners
+                else ""
             )
-
             race_user_prompt = f"""
                         [TASK] Deeply handicap Race {race_num} ONLY for {selected_track}.
                         [TRACK PROFILE] {current_track_profile}
@@ -1826,7 +1799,7 @@ with tab_handicap:
                         [OFFICIAL SCRATCHES & UPDATES]
                         {scratches if scratches.strip() else "No scratches provided."}
 
-                        [EXTRACTED RACE {race_num} PAST PERFORMANCES (Parsed by {active_parser_name})]
+                        [{"RACE " + str(race_num) + " PAST PERFORMANCES (Text copied from the program)" if one_call else "EXTRACTED RACE " + str(race_num) + " PAST PERFORMANCES (Parsed by " + active_parser_name + ")"}]
                         {parsed_race_sheet if parsed_race_sheet else "Inspect attached PDF directly for Race " + str(race_num)}
 
                         [CRITICAL HANDICAPPING DIRECTIVES FOR RACE {race_num}]
@@ -1836,6 +1809,7 @@ with tab_handicap:
                             4. INCLUDE ALL 6 PILLAR SCORES (speed_score, class_score, pace_fit_score, form_cycle_score, surface_distance_score, connections_score) + morning_line_odds + canonical running_style ('E', 'P', 'S', 'C') + trouble_trip_grade ('None', 'Grade A', 'Grade B') + bounce_risk (true/false) + 'why_top_pick_could_lose'.
                             5. NO ARTIFICIAL SCORE INFLATION: Score each pillar honestly on 55-99. Python applies deterministic post-scratch pace bonuses, trouble-trip upgrades, bounce penalties, and track geometry — do NOT double-add +10/+6 on top!
                             6. STRICT STRING SANITIZATION: NEVER use double quotes (") inside text string fields like 'handicapper_notes'. Use single quotes (') or omit them.
+                            {list_runners_note}
                         """
 
             # When Stage 1 extracted clean text from an isolated race slice, avoid sending 40 unrelated PDF pages!
@@ -1852,18 +1826,18 @@ with tab_handicap:
               cur_model_name = ordered_models[min(attempt, len(ordered_models) - 1)]
               cur_max_tokens = recommended_max_output_tokens(cur_model_name, models_by_id)
               try:
-                cur_model = genai.GenerativeModel(
+                response_text = ask(
                     cur_model_name,
-                    system_instruction=system_instruction,
-                    generation_config={
+                    handicap_payload,
+                    {
                         "response_mime_type": "application/json",
                         "temperature": creativity_temp,
                         "max_output_tokens": cur_max_tokens,
                     },
+                    system=system_instruction,
                 )
-                response = cur_model.generate_content(handicap_payload)
-                if response and response.text:
-                  json_str = clean_json_string(response.text)
+                if response_text:
+                  json_str = clean_json_string(response_text)
                   try:
                     parsed_obj = json.loads(json_str)
                   except Exception:
@@ -1877,23 +1851,19 @@ with tab_handicap:
                   candidate_race = unwrap_and_normalize_race(parsed_obj, race_num)
                   candidate_race["race_number"] = race_num  # only this race was asked for
                   if len(candidate_race.get("contenders", [])) >= 2:
+                    if list_runners_note:
+                      card_runners = list_card_runners("", f"RUNNERS: {candidate_race.get('runners_on_card', '')}")
                     # Field check, part 2: every active runner must be rated
                     missing = find_missing_runners(
                         card_runners, candidate_race["contenders"], race_num, field_scratches
                     )
                     if missing:
-                      progress_bar.progress(
-                          race_num / total_races,
-                          text=f"🔎 Race {race_num}: asking again for {len(missing)} missing runner(s)...",
-                      )
+                      say(f"🔎 Race {race_num}: asking again for {len(missing)} missing runner(s)...")
                       candidate_race = request_missing_runners(
-                          race_num, candidate_race, missing, card_text or parsed_race_sheet, cur_model_name
+                          race_num, candidate_race, missing, card_text or parsed_race_sheet, cur_model_name, say
                       )
                     if enable_devils_advocate:
-                      progress_bar.progress(
-                          race_num / total_races,
-                          text=f"🔍 Devil's Advocate auditing Race {race_num} of {total_races}...",
-                      )
+                      say(f"🔍 Devil's Advocate auditing Race {race_num} of {total_races}...")
                       candidate_race = run_devils_advocate_pass(
                           race_num, candidate_race, parsed_race_sheet, cur_model_name
                       )
@@ -1915,14 +1885,120 @@ with tab_handicap:
                   time.sleep(2.5 * (attempt + 1))
                 else:
                   time.sleep(1.0)
+            return normalized_race, last_err
 
-            if normalized_race and len(normalized_race.get("contenders", [])) >= 1:
-              raw_extracted_data.append(normalized_race)
+          raw_extracted_data = []
+
+          def keep_race(race_num, race, err):
+            if race and len(race.get("contenders", [])) >= 1:
+              raw_extracted_data.append(race)
             else:
-              ui.error(f"⚠️ Error analyzing Race {race_num}: {cloud_mode.hide_keys(last_err)}")
+              ui.error(f"⚠️ Error analyzing Race {race_num}: {cloud_mode.hide_keys(err)}")
 
-          executor.shutdown(wait=False)
-          progress_bar.empty()
+          def rate_from_program(race_num, notes):
+            """One call: the program's own text or pages go straight to the handicapping model."""
+            card_text = race_page_slices.get(race_num, {}).get("text", "")
+            if len(card_text) < 400:
+              card_text = ""
+            card_runners = (
+                harness_program[race_num]["runners"] if race_num in harness_program else list_card_runners(card_text)
+            )
+            return rate_race(
+                race_num, card_text, bool(card_text), card_text, card_runners,
+                lambda text="", note="": notes.append(note) if note else None,
+            )
+
+          if one_call:
+            if not race_page_slices and not harness_program:
+              ui.warning("The races couldn't be separated in this PDF, so the whole program is sent for every race. This costs more.")
+            progress_bar = ui.progress(0, text=f"🧠 {active_model_name} handicapping {total_races} races...")
+            race_notes = {r_num: [] for r_num in range(1, total_races + 1)}
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+            try:
+              waiting = {executor.submit(rate_from_program, r_num, race_notes[r_num]): r_num for r_num in race_notes}
+              finished = {}
+              while waiting:
+                done, _ = concurrent.futures.wait(waiting, timeout=2, return_when=concurrent.futures.FIRST_COMPLETED)
+                for future in done:
+                  r_num = waiting.pop(future)
+                  try:
+                    finished[r_num] = future.result()
+                  except Exception as err:
+                    finished[r_num] = (None, err)
+                # Also how a Stop from the phone gets through
+                progress_bar.progress(
+                    len(finished) / total_races,
+                    text=f"🧠 {active_model_name}: {len(finished)} of {total_races} races done. Half-price requests can take a few minutes...",
+                )
+            finally:
+              executor.shutdown(wait=False, cancel_futures=True)  # don't pay for races nobody is waiting for
+            for r_num in sorted(finished):
+              for note in race_notes[r_num]:
+                ui.caption(note)
+              keep_race(r_num, *finished[r_num])
+            progress_bar.empty()
+          else:
+            # Stage 1: Launch controlled 2-worker PDF parsing (avoids 429 burst throttling)
+            progress_bar = ui.progress(
+                0,
+                text=f"⚡ Stage 1: {active_parser_name} parsing {total_races} races from PDF...",
+            )
+
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+            parse_futures = {
+                r_num: executor.submit(parse_race_from_pdf, r_num)
+                for r_num in range(1, total_races + 1)
+            }
+
+            # Stage 2: Deep Race-by-Race Handicapping with user-selected model
+            for race_num in range(1, total_races + 1):
+              progress_bar.progress(
+                  (race_num - 0.5) / total_races,
+                  text=(
+                      f"📄 {active_parser_name} extracting Race {race_num} of"
+                      f" {total_races}..."
+                  ),
+              )
+              try:
+                parsed_race_sheet, used_sliced_text = parse_futures[race_num].result(timeout=75)
+              except Exception:
+                parsed_race_sheet, used_sliced_text = "", False
+
+              # Field check, part 1: the sheet must cover every runner printed on the card.
+              # If the parser dropped any, give the handicapper the full card text instead.
+              card_text = race_page_slices.get(race_num, {}).get("text", "")
+              card_runners = (
+                  harness_program[race_num]["runners"]
+                  if race_num in harness_program
+                  else list_card_runners(card_text, parsed_race_sheet)
+              )
+              active_runners = find_missing_runners(card_runners, [], race_num, field_scratches)
+              if card_text and (
+                  len(parsed_race_sheet) < 400
+                  or names_missing_from_text(active_runners, parsed_race_sheet)
+              ):
+                parsed_race_sheet, used_sliced_text = card_text, True
+
+              progress_bar.progress(
+                  race_num / total_races,
+                  text=(
+                      f"🧠 {active_model_name} handicapping Race {race_num} of"
+                      f" {total_races}..."
+                  ),
+              )
+
+              def say(text="", note="", at=race_num / total_races):
+                if note:
+                  ui.caption(note)
+                else:
+                  progress_bar.progress(at, text=text)
+
+              keep_race(
+                  race_num, *rate_race(race_num, parsed_race_sheet, used_sliced_text, card_text, card_runners, say)
+              )
+
+            executor.shutdown(wait=False)
+            progress_bar.empty()
 
           # --- 4. CALIBRATED TRACK WEIGHTS & DETERMINISTIC QUANT ENGINE ---
           track_weights = get_weights_for_track(selected_track)
@@ -1953,8 +2029,10 @@ with tab_handicap:
                   "track_condition": resolved_track_cond,
                   "live_bias": live_card_bias,
                   "ai_model": active_model_name,
-                  "parser_model": active_parser_name,
-                  "engine_version": compute_engine_version(BASE_DIR),
+                  "parser_model": "" if one_call else active_parser_name,
+                  # Kept apart in the results, so the two setups can be compared
+                  "engine_version": compute_engine_version(BASE_DIR) + ("-1call" if one_call else ""),
+                  "gemini_usage": meter.summary(),
               },
               "races": [],
           }
@@ -2239,6 +2317,7 @@ with tab_handicap:
               data, selected_region, is_preview_mode=True
           )
 
+          ui.caption(gemini_api.describe_cost(data["meta"]["gemini_usage"]))
           safe_date = (
               str(data["meta"]["date"])
               .replace("/", "-")
@@ -2257,6 +2336,39 @@ with tab_handicap:
         except Exception as e:
           ui.error(f"Error: {cloud_mode.hide_keys(e)}")
 
+  def analyze_both(ui):
+    """Runs the card through both setups, keeping the current one's picks on screen."""
+    cards = []
+    for one_call in (False, True):
+      ui.session_state.data_ready = False
+      analyze_card(ui, one_call)
+      if not ui.session_state.data_ready:
+        ui.error("The comparison stopped because one setup didn't finish.")
+        if cards:
+          show_card(ui, cards[0])
+        return
+      cards.append(ui.session_state.json_data)
+    cards[0]["comparison"] = setup_compare.compare(*cards)
+    show_card(ui, cards[0])
+
+  def show_card(ui, card):
+    ui.session_state.json_data = card
+    ui.session_state.html_content = generate_meeting_html(card, selected_region)
+    ui.session_state.preview_html = generate_meeting_html(card, selected_region, is_preview_mode=True)
+    ui.session_state.data_ready = True
+
+  SETUPS = {
+      "Current: two calls per race": analyze_card,
+      "New: one call per race, costs less": lambda ui: analyze_card(ui, one_call=True),
+      "Compare both on this card": analyze_both,
+  }
+  setup = st.radio(
+      "Gemini setup",
+      list(SETUPS),
+      key="gemini_setup",
+      help="The new setup sends each race straight to the handicapping model and tries Google's half-price rate first. Comparing pays for both.",
+  )
+
   if st.button(
       f"Analyze {selected_track} card" if cloud_mode.IS_CLOUD else "Analyze Race Card (Preview Only)",
       key="analyze_card_btn",
@@ -2269,10 +2381,10 @@ with tab_handicap:
       st.error("Choose the surface for the races the program doesn't mark, then analyze.")
     elif cloud_mode.IS_CLOUD:
       st.session_state.data_ready = False
-      cloud_mode.start_job(analyze_card, selected_track, CLOUD_CARDS_DIR)
+      cloud_mode.start_job(SETUPS[setup], selected_track, CLOUD_CARDS_DIR)
       st.rerun()
     else:
-      analyze_card(st)
+      SETUPS[setup](st)
 
   cloud_mode.show_job()
 
@@ -2301,6 +2413,8 @@ with tab_handicap:
       st.session_state.html_content = generate_meeting_html(card, selected_region)
       st.session_state.preview_html = generate_meeting_html(card, selected_region, is_preview_mode=True)
       st.rerun()
+
+    setup_compare.show(st, (st.session_state.json_data or {}).get("comparison"))
 
     priced_races = {r["number"]: r for r in (st.session_state.json_data or {}).get("races", []) if r.get("all_contenders")}
     if priced_races:
@@ -2356,11 +2470,11 @@ with tab_handicap:
           with open(
               os.path.join(LOGS_DIR, log_filename), "w", encoding="utf-8"
           ) as f:
-            json.dump(st.session_state.json_data, f, indent=4)
+            json.dump(setup_compare.publishable(st.session_state.json_data), f, indent=4)
           with open(
               os.path.join(API_OUTPUT_DIR, log_filename), "w", encoding="utf-8"
           ) as f:
-            json.dump(st.session_state.json_data, f, indent=4)
+            json.dump(setup_compare.publishable(st.session_state.json_data), f, indent=4)
 
         try:
           conn = get_db_connection()
