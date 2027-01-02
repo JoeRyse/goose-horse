@@ -45,6 +45,11 @@ def _secret(name):
   return str(value or os.environ.get(name) or "").strip()
 
 
+def record_store():
+  """The private GitHub repository that keeps the track record, or blanks if not set up."""
+  return {"repo": _secret("TRACK_RECORD_REPO"), "token": _secret("TRACK_RECORD_TOKEN")}
+
+
 def require_sign_in():
   """Stops the page here unless this visitor has entered the password."""
   if not IS_CLOUD or st.session_state.get("_signed_in"):

@@ -31,9 +31,26 @@ Each finished card shows its estimated cost. Prices are listed at the top of `ge
 - Choose the category, region and track at the top, upload the PDF, and press **Analyze**. You can lock the phone. The analysis carries on, and the card is there when you come back.
 - **Download card for PC** saves the picks as a `.json` file. On the PC, use **Open a finished card**, choose that file, then **Save & Publish**. That puts the card in the web app and the betting history.
 
+## Track record
+
+Every analysis saves a small copy of the card, with the time and app version, before the race. On the PC it goes to `logs/track_record`. The cloud app forgets its files when it restarts, so it needs a private GitHub repository to keep them:
+
+1. Create a **private** repository, for example `exacta-track-record`. Don't use this one: every push here restarts the app.
+2. In GitHub, go to Settings > Developer settings > [Fine-grained tokens](https://github.com/settings/personal-access-tokens/new). Choose **Only select repositories** and pick that repository. Under permissions, set **Contents** to **Read and write**. Note the expiry date: saving stops when the token expires, and the app says so after each analysis.
+3. In the app's Secrets, add these two lines above any `[section]`:
+
+   ```toml
+   TRACK_RECORD_REPO = "JoeRyse/exacta-track-record"
+   TRACK_RECORD_TOKEN = "your token"
+   ```
+
+   Put the same two lines in `.streamlit/secrets.toml` on the PC to see one combined record. Git ignores that file.
+
+After the races, paste the results under **Results**, then press **Score my cards** at the top of **Performance Analytics**.
+
 ## Limits
 
-- The cloud app doesn't publish or keep anything for good. Download any card you want to keep. Finished cards disappear when the app restarts, which includes every push to GitHub.
+- The cloud app doesn't publish, and keeps only the track record above. Download any card you want to keep. Finished cards disappear when the app restarts, which includes every push to GitHub.
 - A push to GitHub during an analysis can interrupt it.
 - Performance Analytics shows the history as of the PC's last push. Enter results on the PC.
 - After 12 hours without a visit the app sleeps. Opening it wakes it up, which takes a minute or so.

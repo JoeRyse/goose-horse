@@ -6,6 +6,7 @@ Shared by app2.py (inference & UI) and run_optimizer.py (historical replay optim
 so live ratings and backtest weights are 100% mathematically aligned.
 """
 
+import ast
 from datetime import datetime
 from fractions import Fraction
 import hashlib
@@ -545,7 +546,7 @@ def parse_odds_to_decimal(odds_val):
     s_clean = s.replace("$", "").replace("£", "").replace("€", "").replace(",", "").strip()
 
     # Fractional: '5-2', '9/5', '10-1'
-    m_frac = re.match(r"^(\d+(?:\.\d+)?)\s*[-/:]\s*(\d+(?:\.\d+)?)$", s_clean)
+    m_frac = re.match(r"^(\d+(?:\.\d+)?)\s*(?:[-/:]|TO)\s*(\d+(?:\.\d+)?)$", s_clean)
     if m_frac:
         num = float(m_frac.group(1))
         den = float(m_frac.group(2))
@@ -1759,7 +1760,13 @@ def merge_contenders(existing, extra):
 def compute_engine_version(base_dir):
     """Short fingerprint of the logic behind a pick, so results can be compared by version."""
     digest = hashlib.sha256()
-    paths = [os.path.join(base_dir, f) for f in ("app2.py", "handicapping_engine.py")]
+    # Only the analysis itself counts, so changing a button or page doesn't start a new version
+    with open(os.path.join(base_dir, "app2.py"), encoding="utf-8") as f:
+        source = f.read()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.FunctionDef) and node.name == "analyze_card":
+            digest.update(ast.dump(node).encode())
+    paths = [os.path.join(base_dir, "handicapping_engine.py")]
     logic_dir = os.path.join(base_dir, "logic")
     if os.path.isdir(logic_dir):
         paths += [os.path.join(logic_dir, f) for f in sorted(os.listdir(logic_dir)) if f.endswith(".md")]
