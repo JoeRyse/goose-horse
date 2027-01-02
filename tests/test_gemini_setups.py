@@ -151,6 +151,7 @@ class PageTest(unittest.TestCase):
               for m in ("gemini-4-hydrogen", "gemini-3.8-flash")]
     env = {"EXACTA_LOCAL": "1", "GEMINI_API_KEY": "AQ." + "x" * 50}
     with mock.patch.dict(os.environ, env), \
+         mock.patch("cloud_mode.IS_CLOUD", False), \
          mock.patch("google.generativeai.GenerativeModel", OldModel), \
          mock.patch("handicapping_engine.fetch_available_gemini_models", lambda key: (models, None)), \
          mock.patch("fresh_modules.drop_changed", lambda folder: set()), \
