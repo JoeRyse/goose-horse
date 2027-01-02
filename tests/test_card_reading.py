@@ -78,3 +78,10 @@ def test_real_us_card(pdf, total, counts):
         pytest.skip("card not in this checkout")
     slices = e.slice_pdf_pages_by_race(path, total)
     assert [len(e.list_card_runners(slices[r]["text"])) for r in range(1, total + 1)] == counts
+
+
+def test_cover_pages_do_not_hide_the_first_races():
+    start = "6 Furlongs   TEST PARK - Thursday, December 31, 2026  \n" + "runner " * 50
+    more = "Continued from previous page - TEST PARK - Thursday, December 31, 2026, Race: 3\n" + "runner " * 50
+    pages = ["TEST PARK, Thursday, 12/31/26 Horses In Today", "Profile Sheet", start, start, start, more]
+    assert {r: v["pages"] for r, v in e.map_race_text(pages, 3).items()} == {1: [2], 2: [3], 3: [4, 5]}

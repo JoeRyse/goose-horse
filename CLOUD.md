@@ -16,6 +16,16 @@ The same `app2.py` runs on Streamlit Community Cloud (free) and opens in a phone
 3. **Make it private.** In the app, **Share** > turn off **Make this app public**. You then sign in with your own email before you even reach the password. Apps from a public repository start public.
 4. **On the PC**, run `git pull` once in the project folder, so that the PC has these changes too.
 
+## What Gemini costs
+
+Under **Gemini setup**, above the Analyze button, choose how a card is analyzed:
+
+- **Current: two calls per race.** One model copies out the program, and the handicapping model rates the race.
+- **New: one call per race, costs less.** Each race goes straight to the handicapping model. It asks for Google's half-price Flex rate first. If that is full or takes over 5 minutes, it pays the standard rate for that race, and after two such failures for the rest of the card.
+- **Compare both on this card.** Runs and pays for both, keeps the current setup's picks on the card, and shows the two side by side.
+
+Each finished card shows its estimated cost. Prices are listed at the top of `gemini_api.py` and need updating when Google changes them. Your bill in Google AI Studio is the final word.
+
 ## Using it
 
 - Choose the category, region and track at the top, upload the PDF, and press **Analyze**. You can lock the phone. The analysis carries on, and the card is there when you come back.
