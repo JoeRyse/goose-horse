@@ -13,6 +13,8 @@ import time
 import urllib.error
 import urllib.request
 
+HYDROGEN, HELIUM = "gemini-4-hydrogen", "gemini-helium"
+
 API = "https://generativelanguage.googleapis.com/v1beta/models/"
 
 # Dollars per million tokens (input, output) at the standard rate, for prompts under 200,000
@@ -27,7 +29,7 @@ PRICES = {
     "gemini-3.1-flash-lite": (0.25, 1.50),
 }
 TIER_RATE = {"flex": 0.5, "standard": 1.0, "priority": 1.8}
-CACHE_READ_RATE = {"gemini-3.1-pro-preview": 0.10}  # 0.05 for Gemini 4
+CACHE_READ_RATE = 0.05  # of the input price, for the Gemini 4 family. 0.10 for older models
 # From this date Gemini 4 charges extra for input it stores for reuse. Little of a race's prompt
 # repeats, so generate() opts out. Google's older package can't, so its requests pay this.
 CACHE_WRITE_FEE = (date(2027, 1, 12), 1.25, 4096)
@@ -89,6 +91,10 @@ class Meter:
     }
 
 
+def _is_gemini_4(model):
+  return model.startswith("gemini-4") or model == HELIUM  # Hydrogen's successor, sold on the same terms
+
+
 def call_cost(call, on=None):
   """Estimated dollars for one request, or None for a model whose price isn't known."""
   price = PRICES.get(call["model"])
@@ -96,9 +102,9 @@ def call_cost(call, on=None):
     return None
   fresh = max(0, call["input"] - call["cached"])
   start, fee, minimum = CACHE_WRITE_FEE
-  if call["model"].startswith("gemini-4") and (on or date.today()) >= start and call["stored"] and call["input"] >= minimum:
+  if _is_gemini_4(call["model"]) and (on or date.today()) >= start and call["stored"] and call["input"] >= minimum:
     fresh *= fee  # Google doesn't report how much was stored, so this assumes all of it
-  cached = call["cached"] * CACHE_READ_RATE.get(call["model"], 0.05 if "gemini-4" in call["model"] else 0.10)
+  cached = call["cached"] * (CACHE_READ_RATE if _is_gemini_4(call["model"]) else 0.10)
   return ((fresh + cached) * price[0] + call["output"] * price[1]) / 1e6 * TIER_RATE.get(call["tier"], 1.0)
 
 
@@ -114,12 +120,17 @@ def describe_cost(summary):
   )
 
 
-def _part(item):
+def _part(item, model=""):
   if isinstance(item, str):
     return {"text": item}
   if isinstance(item, dict):
-    return {"inlineData": {"mimeType": item["mime_type"], "data": base64.b64encode(item["data"]).decode()}}
-  return {"fileData": {"mimeType": item.mime_type, "fileUri": item.uri}}  # an uploaded file
+    part = {"inlineData": {"mimeType": item["mime_type"], "data": base64.b64encode(item["data"]).decode()}}
+  else:
+    part = {"fileData": {"mimeType": item.mime_type, "fileUri": item.uri}}  # an uploaded file
+  if model == HELIUM:
+    # Helium looks only at pictures of the pages unless asked to read the PDF's text too
+    part["documentMetadata"] = {"contentLayers": ["PAGE_IMAGE", "PAGE_TEXT"]}
+  return part
 
 
 def _post(model, body, key, timeout):
@@ -148,27 +159,37 @@ def generate(model, parts, key, meter, system="", flex=True, temperature=None, m
   standard rate if that is full, stalls or isn't offered for the model. Raises GeminiError.
   """
   body = {
-      "contents": [{"role": "user", "parts": [_part(p) for p in parts]}],
+      "contents": [{"role": "user", "parts": [_part(p, model) for p in parts]}],
       "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": max_output_tokens},
   }
-  if model.startswith("gemini-4"):
+  if _is_gemini_4(model):
     body["cacheControl"] = {"mode": "OFF"}
   if temperature is not None:  # Gemini 4 ignores it
     body["generationConfig"]["temperature"] = temperature
   if system:
     body["systemInstruction"] = {"parts": [{"text": system}]}
 
+  def send(request, timeout):
+    try:
+      return (post or _post)(model, request, key, timeout)
+    except GeminiError as err:
+      # Google's docs don't say whether Helium takes this setting. A refused request costs nothing.
+      if err.code != 400 or "cache" not in str(err).lower() or "cacheControl" not in body:
+        raise
+      del body["cacheControl"]
+      return (post or _post)(model, {k: v for k, v in request.items() if k != "cacheControl"}, key, timeout)
+
   reply = None
   if flex and meter.flex_open:
     try:
-      reply, served = (post or _post)(model, {**body, "serviceTier": "flex"}, key, FLEX_TIMEOUT)
+      reply, served = send({**body, "serviceTier": "flex"}, FLEX_TIMEOUT)
     except GeminiError as err:
       refused_flex = err.code == 400 and "flex" in str(err).lower()
       if err.code not in (None, 429, 500, 503, 504) and not refused_flex:
         raise
       meter.flex_failed()
   if reply is None:
-    reply, served = (post or _post)(model, body, key, STANDARD_TIMEOUT)
+    reply, served = send(body, STANDARD_TIMEOUT)
 
   usage = reply.get("usageMetadata", {})
   tier = str(usage.get("serviceTier") or served or "standard").lower()
