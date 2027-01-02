@@ -22,7 +22,9 @@ Under **Gemini setup**, above the Analyze button, choose how a card is analyzed:
 
 - **Current: two calls per race.** One model copies out the program, and the handicapping model rates the race.
 - **New: one call per race, costs less.** Each race goes straight to the handicapping model. It asks for Google's half-price Flex rate first. If that is full or takes over 5 minutes, it pays the standard rate for that race, and after two such failures for the rest of the card.
-- **Compare both on this card.** Runs and pays for both, keeps the current setup's picks on the card, and shows the two side by side.
+- **New, with Gemini Helium.** The same, but with Helium, Hydrogen's successor at the same price per token. To go back, pick one of the setups above.
+- **Compare both on this card.** Runs and pays for the current and new setups, keeps the current setup's picks on the card, and shows the two side by side.
+- **Compare Hydrogen and Helium, one call each.** The same for the two models, keeping Hydrogen's picks on the card.
 
 Each finished card shows its estimated cost. Prices are listed at the top of `gemini_api.py` and need updating when Google changes them. Your bill in Google AI Studio is the final word.
 

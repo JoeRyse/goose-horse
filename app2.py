@@ -1271,9 +1271,10 @@ with tab_handicap:
 
   # `ui` is `st` on the PC. In the cloud it is a background job, so nothing in
   # here may call `st` directly.
-  def analyze_card(ui, one_call=False):
+  def analyze_card(ui, one_call=False, model=None):
+      handicapper = model or target_model
       with ui.spinner(
-          f"🧠 Handicapping with {target_model}, one call per race..."
+          f"🧠 Handicapping with {handicapper}, one call per race..."
           if one_call
           else f"⚡ Parsing PDF with {parser_model} ➔ 🧠 Handicapping with"
           f" {target_model} (Temp: {creativity_temp})..."
@@ -1293,7 +1294,7 @@ with tab_handicap:
               return gemini_api.generate(
                   model_name, payload if isinstance(payload, list) else [payload], api_key, meter, system=system or "",
                   temperature=generation_config.get("temperature"),
-                  max_output_tokens=generation_config.get("max_output_tokens", 8192),
+                  max_output_tokens=max(32768, generation_config.get("max_output_tokens", 0)),  # thinking counts
               )
             model = genai.GenerativeModel(model_name, system_instruction=system, generation_config=generation_config)
             reply = model.generate_content(payload)
@@ -1537,7 +1538,7 @@ with tab_handicap:
               try:
                 rf_detect = get_remote_file()
                 count_text = ask(
-                    normalize_model_name(target_model if one_call else parser_model, all_model_ids),
+                    normalize_model_name(handicapper if one_call else parser_model, all_model_ids),
                     [detector_prompt, rf_detect],
                     {"response_mime_type": "application/json"},
                 )
@@ -1566,7 +1567,7 @@ with tab_handicap:
           import concurrent.futures
 
           active_parser_name = normalize_model_name(parser_model, all_model_ids)
-          active_model_name = normalize_model_name(target_model, all_model_ids)
+          active_model_name = normalize_model_name(handicapper, all_model_ids)
           parser_fallback_chain = build_fallback_model_chain(active_parser_name, active_parser_name, all_model_ids)
           handicap_fallback_chain = (
               [active_model_name]
@@ -2350,19 +2351,19 @@ with tab_handicap:
         except Exception as e:
           ui.error(f"Error: {cloud_mode.hide_keys(e)}")
 
-  def analyze_both(ui):
-    """Runs the card through both setups, keeping the current one's picks on screen."""
+  def analyze_both(ui, runs=({}, {"one_call": True}), names=("Current", "New")):
+    """Runs the card through two setups, keeping the first one's picks on screen."""
     cards = []
-    for one_call in (False, True):
+    for run in runs:
       ui.session_state.data_ready = False
-      analyze_card(ui, one_call)
+      analyze_card(ui, **run)
       if not ui.session_state.data_ready:
         ui.error("The comparison stopped because one setup didn't finish.")
         if cards:
           show_card(ui, cards[0])
         return
       cards.append(ui.session_state.json_data)
-    cards[0]["comparison"] = setup_compare.compare(*cards)
+    cards[0]["comparison"] = setup_compare.compare(*cards, names)
     show_card(ui, cards[0])
 
   def show_card(ui, card):
@@ -2374,7 +2375,13 @@ with tab_handicap:
   SETUPS = {
       "Current: two calls per race": analyze_card,
       "New: one call per race, costs less": lambda ui: analyze_card(ui, one_call=True),
+      "New, with Gemini Helium": lambda ui: analyze_card(ui, one_call=True, model=gemini_api.HELIUM),
       "Compare both on this card": analyze_both,
+      "Compare Hydrogen and Helium, one call each": lambda ui: analyze_both(
+          ui,
+          [{"one_call": True, "model": m} for m in (gemini_api.HYDROGEN, gemini_api.HELIUM)],
+          ("Hydrogen", "Helium"),
+      ),
   }
   setup = st.radio(
       "Gemini setup",

@@ -69,6 +69,28 @@ class FlexTest(unittest.TestCase):
     self.assertAlmostEqual(after, (6250 + 250) * 1.5 / 1e6)
     self.assertAlmostEqual(gemini_api.call_cost({**call, "stored": False}, gemini_api.date(2027, 1, 12)), before)
 
+  def test_helium_reads_pdf_text_and_opts_out_of_the_cache_fee(self):
+    bodies = []
+    pdf = {"mime_type": "application/pdf", "data": b"%PDF"}
+    for model in (gemini_api.HYDROGEN, gemini_api.HELIUM):
+      gemini_api.generate(model, ["hi", pdf], "key", gemini_api.Meter(),
+                          post=lambda m, body, key, timeout: bodies.append(body) or reply())
+    self.assertEqual([b["cacheControl"]["mode"] for b in bodies], ["OFF", "OFF"])
+    hydrogen, helium = (b["contents"][0]["parts"] for b in bodies)
+    self.assertNotIn("documentMetadata", hydrogen[1])
+    self.assertEqual(helium[1]["documentMetadata"], {"contentLayers": ["PAGE_IMAGE", "PAGE_TEXT"]})
+    self.assertNotIn("documentMetadata", helium[0])
+
+  def test_carries_on_at_half_price_if_the_cache_setting_is_refused(self):
+    def post(model, body, key, timeout):
+      if "cacheControl" in body:
+        raise gemini_api.GeminiError("400 cache_control is not supported", 400)
+      return reply(tier=body.get("serviceTier", "standard"))
+    meter = gemini_api.Meter()
+    gemini_api.generate(gemini_api.HELIUM, ["hi"], "key", meter, post=post)
+    self.assertEqual(meter.summary()["flex_calls"], 1)
+    self.assertTrue(meter.calls[0]["stored"])
+
   def test_unknown_price_is_not_guessed(self):
     meter = gemini_api.Meter()
     meter.add("gemini-9", 10, 10)
@@ -200,6 +222,15 @@ class PageTest(unittest.TestCase):
     public = json.dumps(setup_compare.publishable(card))
     self.assertNotIn("gemini_usage", public)
     self.assertNotIn("comparison", public)
+
+  def test_hydrogen_and_helium_side_by_side(self):
+    page, old, new = self.run_setup("Compare Hydrogen and Helium, one call each")
+    self.assertFalse(old)
+    self.assertEqual([m for m, _, _ in new], ["gemini-4-hydrogen"] * 3 + ["gemini-helium"] * 3)
+    card = page.session_state.json_data
+    self.assertEqual(card["meta"]["ai_model"], "gemini-4-hydrogen")
+    self.assertIn("Helium top pick", card["comparison"]["rows"][0])
+    self.assertRegex(setup_compare.headline(card["comparison"]), r"Hydrogen .*\d, Helium .*\d\.")
 
 
 if __name__ == "__main__":
